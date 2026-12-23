@@ -1,0 +1,110 @@
+namespace marrow
+
+const BULK_LIMIT: u64 = 65536
+const ARG_LIMIT: u64 = 64
+// Fits a 64 KiB GET or single-key MGET reply including array header, bulk header, and CRLFs.
+const MAX_REPLY: u64 = BULK_LIMIT + 16
+
+@derive(Copy)
+struct Incomplete {}
+
+@derive(Copy)
+struct Invalid {}
+
+@derive(Copy)
+struct Span {
+    start: u64,
+    end: u64,
+}
+
+@inline
+fn arg(bytes: [u8], spans: [Span], index: u64) -> [u8] from { bytes } {
+    let s = spans[index]
+    bytes[s.start..s.end]
+}
+
+@inline
+@overflow(wrap)
+priv fn expect(bytes: [u8], mut at: u64, byte: u8) fails { Incomplete, Invalid } {
+    if at >= bytes.len() { fail Incomplete {} }
+    if bytes[at] != byte { fail Invalid {} }
+    at += 1
+}
+
+@inline
+@overflow(wrap)
+priv fn crlf(bytes: [u8], mut at: u64) fails { Incomplete, Invalid } {
+    expect(bytes, mut at, '\r')?
+    expect(bytes, mut at, '\n')?
+}
+
+@inline
+@overflow(wrap)
+priv fn length(bytes: [u8], mut at: u64, marker: u8, limit: u64) -> u64 fails { Incomplete, Invalid } {
+    expect(bytes, mut at, marker)?
+    if at >= bytes.len() { fail Incomplete {} }
+    let d0 = bytes[at].wrapping_sub(48u8)
+    if d0 > 9u8 { fail Invalid {} }
+    at += 1
+    let n: u64 = d0.to_u64()
+    if at < bytes.len() && bytes[at] != '\r' {
+        if d0 == 0u8 { fail Invalid {} }
+        while at < bytes.len() {
+            if bytes[at] == '\r' { break }
+            let d = bytes[at].wrapping_sub(48u8)
+            if d > 9u8 { fail Invalid {} }
+            if n > limit { fail Invalid {} }
+            n = n * 10u64 + d.to_u64()
+            at += 1
+        }
+    }
+    if n > limit { fail Invalid {} }
+    crlf(bytes, mut at)?
+    n
+}
+
+@overflow(wrap)
+fn read_frame(bytes: [u8], mut at: u64, mut spans: Vec<Span>) fails { Incomplete, Invalid } {
+    spans.clear()
+    let count = length(bytes, mut at, '*', ARG_LIMIT)?
+    if count == 0 { fail Invalid {} }
+    for _ in 0..count {
+        let n = length(bytes, mut at, '$', BULK_LIMIT)?
+        if n > bytes.len() - at { fail Incomplete {} }
+        spans.push(Span { start: at, end: at + n })
+        at += n
+        crlf(bytes, mut at)?
+    }
+}
+
+@inline
+@overflow(wrap)
+fn bulk(mut out: std.bytes.Bytes, value: [u8]) {
+    out.reserve(value.len() + 24)
+    out.push_byte('$')
+    out.push_u64(value.len())
+    out.push_str("\r\n")
+    out.push_bytes(value)
+    out.push_str("\r\n")
+}
+
+@inline
+@overflow(wrap)
+fn number(mut out: std.bytes.Bytes, value: i64) {
+    out.push_byte(':')
+    out.push_i64(value)
+    out.push_str("\r\n")
+}
+
+test "oversized declarations fail before their payload arrives" {
+    let frames: Vec<str> = ["*65\r\n", "*1\r\n$65537\r\n", "*1\r\n$18446744073709551616\r\n"]
+    let spans: Vec<Span> = Vec.with_capacity(ARG_LIMIT)
+    for frame in frames {
+        let at: u64 = 0
+        let rejected = try {
+            read_frame(frame, mut at, mut spans)?
+            false
+        } catch { Invalid {} => true, Incomplete {} => false }
+        assert rejected
+    }
+}

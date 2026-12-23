@@ -1,0 +1,74 @@
+namespace marrow
+
+pub fn main() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Signals, std.sys.Stdio } {
+    try {
+        let addr_str = match std.sys.Env.var_non_empty("MARROW_ADDR") {
+            .Some(raw) => raw,
+            .None => "127.0.0.1:6380",
+        }
+        let addr = std.sys.SocketAddr.parse(addr_str)?
+        let max_clients = match std.sys.Env.var_non_empty("MARROW_MAX_CLIENTS") {
+            .Some(raw) => {
+                let n = std.num.parse_u64(raw)?
+                if n < 1 {
+                    std.sys.Stdio.eprintln("Invalid MARROW_MAX_CLIENTS '$raw'. Use a positive integer.")
+                    return 1
+                }
+                n
+            },
+            .None => DEFAULT_MAX_CLIENTS,
+        }
+        let auto_compact = match std.sys.Env.var_non_empty("MARROW_AOF_AUTO_COMPACT") {
+            .Some(raw) => std.num.parse_u64(raw)?,
+            .None => DEFAULT_AUTO_COMPACT_BYTES,
+        }
+        let sync = match std.sys.Env.var_non_empty("MARROW_AOF_SYNC") {
+            .Some(raw) => match parse_sync_policy(raw) {
+                .Some(p) => p,
+                .None => {
+                    std.sys.Stdio.eprintln("Invalid MARROW_AOF_SYNC '$raw'. Use always, everysec, or no.")
+                    return 1
+                },
+            },
+            .None => SyncPolicy.EverySec,
+        }
+        let store = store_new()?
+        let signals = std.sys.Signals.open([.Int, .Term])?
+        defer std.sys.Signals.close(move signals) ?? ()
+        let aof = match std.sys.Env.var_non_empty("MARROW_AOF") {
+            .Some(path) => aof_open(path, sync, auto_compact, mut store, now_ms(), wall_ms())?,
+            .None => aof_disabled(),
+        }
+        defer aof_close(move aof)
+        let listener = std.sys.Net.listen(addr, std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        serve(listener, move store, mut aof, max_clients, signals)?
+        aof_finish(mut aof)?
+        0
+    } catch {
+        CorruptLog { reason } => {
+            std.sys.Stdio.eprintln("Cannot load AOF. $reason.")
+            1
+        },
+        AofError { message } => {
+            std.sys.Stdio.eprintln("AOF write failed. $message.")
+            1
+        },
+        std.os.Errno { code } => {
+            std.sys.Stdio.eprintln("Cannot initialize server. OS error $code.")
+            1
+        },
+        std.Overflow {} => {
+            std.sys.Stdio.eprintln("Invalid numeric environment variable.")
+            1
+        },
+        std.Malformed { .. } => {
+            std.sys.Stdio.eprintln("Invalid server configuration value.")
+            1
+        },
+        std.sys.IoError { kind, .. } => {
+            std.sys.Stdio.eprintln("Cannot serve. ${kind.message()}")
+            1
+        },
+    }
+}

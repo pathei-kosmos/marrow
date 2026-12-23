@@ -1,0 +1,387 @@
+namespace marrow
+
+priv fn run_session(mut store: Store, mut session: Session, now_ms: i64, args: Vec<[u8]>) -> str {
+    let buf = std.bytes.Bytes.new()
+    let spans: Vec<Span> = Vec.with_capacity(args.len())
+    for item in args {
+        let start = buf.len()
+        buf.push_bytes(item)
+        spans.push(Span { start, end: buf.len() })
+    }
+    let out = std.bytes.Bytes.new()
+    provide { std.sys.MemFs() } {
+        let aof = aof_disabled()
+        defer aof_close(move aof)
+        execute(mut store, mut session, mut aof, buf, spans, now_ms, 0, ServerStats {}, mut out)
+    }
+    out.to_str() ?? ""
+}
+
+priv fn run_command(mut store: Store, now_ms: i64, args: Vec<[u8]>) -> str {
+    let session = Session {}
+    run_session(mut store, mut session, now_ms, args)
+}
+
+test "handshake and connection commands match RESP2 rules" {
+    let store = Store {}
+    let session = Session { id: 7 }
+    assert run_session(mut store, mut session, 0, ["PING"]) == "+PONG\r\n"
+    assert run_session(mut store, mut session, 0, ["PING", "hi"]) == "$2\r\nhi\r\n"
+    assert run_session(mut store, mut session, 0, ["PING", "a", "b"]) == "-ERR wrong number of arguments for 'ping' command\r\n"
+    assert run_session(mut store, mut session, 0, ["ECHO", "hi"]) == "$2\r\nhi\r\n"
+    assert run_session(mut store, mut session, 0, ["SELECT", "0"]) == "+OK\r\n"
+    assert run_session(mut store, mut session, 0, ["SELECT", "1"]) == "-ERR DB index is out of range\r\n"
+    assert run_session(mut store, mut session, 0, ["SELECT", "-1"]) == "-ERR DB index is out of range\r\n"
+    assert run_session(mut store, mut session, 0, ["SELECT", "abc"]) == "-ERR value is not an integer or out of range\r\n"
+    let expected_hello = "*14\r\n$6\r\nserver\r\n$6\r\nmarrow\r\n$7\r\nversion\r\n$5\r\n0.4.0\r\n$5\r\nproto\r\n:2\r\n$2\r\nid\r\n:7\r\n$4\r\nmode\r\n$10\r\nstandalone\r\n$4\r\nrole\r\n$6\r\nmaster\r\n$7\r\nmodules\r\n*0\r\n"
+    assert run_session(mut store, mut session, 0, ["HELLO"]) == expected_hello
+    assert run_session(mut store, mut session, 0, ["HELLO", "2"]) == expected_hello
+    assert run_session(mut store, mut session, 0, ["HELLO", "2", "SETNAME", "app"]) == expected_hello
+    assert run_session(mut store, mut session, 0, ["CLIENT", "GETNAME"]) == "$3\r\napp\r\n"
+    assert run_session(mut store, mut session, 0, ["HELLO", "2", "SETNAME", "next", "BAD"]) == "-ERR Syntax error in HELLO option 'BAD'\r\n"
+    assert run_session(mut store, mut session, 0, ["CLIENT", "GETNAME"]) == "$3\r\napp\r\n"
+    assert run_session(mut store, mut session, 0, ["HELLO", "3"]) == "-NOPROTO unsupported protocol version\r\n"
+    assert run_session(mut store, mut session, 0, ["HELLO", "abc"]) == "-ERR Protocol version is not an integer or out of range\r\n"
+    assert run_session(mut store, mut session, 0, ["HELLO", "2", "AUTH", "p"]) == "-ERR AUTH not supported\r\n"
+    assert run_session(mut store, mut session, 0, ["CLIENT", "ID"]) == ":7\r\n"
+    assert run_session(mut store, mut session, 0, ["CLIENT", "SETNAME", "a b"]) == "-ERR Client names cannot contain spaces, newlines or special characters.\r\n"
+    assert run_session(mut store, mut session, 0, ["CLIENT", "SETNAME", ""]) == "+OK\r\n"
+    assert run_session(mut store, mut session, 0, ["CLIENT", "GETNAME"]) == "$-1\r\n"
+    assert run_session(mut store, mut session, 0, ["CLIENT", "SETINFO", "LIB-NAME", "redis-py"]) == "+OK\r\n"
+    assert run_session(mut store, mut session, 0, ["CLIENT", "SETINFO", "LIB-VER", "8.2.1"]) == "+OK\r\n"
+    assert run_session(mut store, mut session, 0, ["CLIENT", "SETINFO", "LIB-NAME", "a b"]) == "-ERR LIB-NAME cannot contain spaces, newlines or special characters.\r\n"
+    assert run_session(mut store, mut session, 0, ["CLIENT", "SETINFO", "BAD", "v"]) == "-ERR Unrecognized option 'BAD'\r\n"
+    assert run_session(mut store, mut session, 0, ["CLIENT", "NOPE"]) == "-ERR unknown subcommand 'NOPE'. Try CLIENT HELP.\r\n"
+}
+
+test "failed writes preserve the counter and its original deadline" {
+    let store = Store {}
+    assert run_command(mut store, 0, ["SET", "n", "9223372036854775807", "PX", "1500"]) == "+OK\r\n"
+    assert run_command(mut store, 1, ["INCR", "n"]) == "-ERR increment or decrement would overflow\r\n"
+    assert run_command(mut store, 2, ["SET", "n", "0", "EX", "9223372036854775807"]) == "-ERR invalid expire time in 'set' command\r\n"
+    assert run_command(mut store, 3, ["GET", "n"]) == "$19\r\n9223372036854775807\r\n"
+    assert run_command(mut store, 4, ["DECR", "n"]) == ":9223372036854775806\r\n"
+    assert ttl(mut store, "n", 1000) == 1
+    assert ttl(mut store, "n", 1001) == 0
+    assert run_command(mut store, 1500, ["INCR", "n"]) == ":1\r\n"
+    assert ttl(mut store, "n", 1500) == -1
+    assert run_command(mut store, 1501, ["EXPIRE", "n", "0"]) == ":1\r\n"
+    assert ttl(mut store, "n", 1501) == -2
+}
+
+test "plain SET clears expiry and duplicate keys count once only for DEL" {
+    let store = Store {}
+    assert run_command(mut store, 0, ["SET", "a", "1", "EX", "1"]) == "+OK\r\n"
+    assert run_command(mut store, 1, ["SET", "a", ""]) == "+OK\r\n"
+    assert run_command(mut store, 2, ["SET", "b", "2"]) == "+OK\r\n"
+    assert run_command(mut store, 3, ["EXPIRE", "b", "1"]) == ":1\r\n"
+    assert run_command(mut store, 1003, ["EXISTS", "a", "a", "b"]) == ":2\r\n"
+    assert run_command(mut store, 1003, ["GET", "a"]) == "$0\r\n\r\n"
+    assert run_command(mut store, 1003, ["DEL", "a", "a", "b"]) == ":1\r\n"
+    assert run_command(mut store, 1003, ["GET", "a"]) == "$-1\r\n"
+}
+
+test "counters reject noncanonical integers and preserve the signed minimum" {
+    let store = Store {}
+    let invalid: Vec<str> = ["", "01", "-0", "+1", "1 ", "9223372036854775808", "-9223372036854775809"]
+    for delta in invalid {
+        let reply = run_command(mut store, 0, ["INCRBY", "n", delta])
+        assert reply == "-ERR value is not an integer or out of range\r\n"
+    }
+    assert store.entries.is_empty()
+    assert run_command(mut store, 0, ["INCRBY", "n", "-9223372036854775808"]) == ":-9223372036854775808\r\n"
+    assert run_command(mut store, 0, ["DECR", "n"]) == "-ERR increment or decrement would overflow\r\n"
+    assert run_command(mut store, 0, ["GET", "n"]) == "$20\r\n-9223372036854775808\r\n"
+    assert run_command(mut store, 0, ["DECRBY", "n", "0"]) == ":-9223372036854775808\r\n"
+    assert run_command(mut store, 0, ["DECRBY", "n", "1"]) == "-ERR increment or decrement would overflow\r\n"
+    assert run_command(mut store, 0, ["DECRBY", "n", "-9223372036854775808"]) == ":0\r\n"
+}
+
+test "SET options, millisecond expiry, batch, and admin commands match RESP2 rules" {
+    let store = Store {}
+    assert run_command(mut store, 0, ["SET", "k", "v", "NX", "XX"]) == "-ERR syntax error\r\n"
+    assert run_command(mut store, 0, ["SET", "k", "v", "EX", "1", "KEEPTTL"]) == "-ERR syntax error\r\n"
+    assert run_command(mut store, 0, ["SET", "k", "v", "KEEPTTL", "PX", "10"]) == "-ERR syntax error\r\n"
+    assert run_command(mut store, 0, ["SET", "k", "v", "XX"]) == "$-1\r\n"
+    assert run_command(mut store, 0, ["SET", "k", "v1", "NX", "GET"]) == "$-1\r\n"
+    assert run_command(mut store, 0, ["SET", "k", "v2", "NX", "GET"]) == "$2\r\nv1\r\n"
+    assert run_command(mut store, 0, ["GET", "k"]) == "$2\r\nv1\r\n"
+    assert run_command(mut store, 0, ["SET", "k", "v2", "XX", "PX", "1500", "GET"]) == "$2\r\nv1\r\n"
+    assert run_command(mut store, 200, ["PTTL", "k"]) == ":1300\r\n"
+    assert run_command(mut store, 200, ["SET", "k", "v3", "KEEPTTL"]) == "+OK\r\n"
+    assert run_command(mut store, 300, ["PTTL", "k"]) == ":1200\r\n"
+    assert run_command(mut store, 300, ["PERSIST", "k"]) == ":1\r\n"
+    assert run_command(mut store, 300, ["PERSIST", "k"]) == ":0\r\n"
+    assert run_command(mut store, 300, ["PTTL", "k"]) == ":-1\r\n"
+    assert run_command(mut store, 300, ["PEXPIRE", "k", "250"]) == ":1\r\n"
+    assert run_command(mut store, 400, ["PTTL", "k"]) == ":150\r\n"
+    assert run_command(mut store, 550, ["PTTL", "k"]) == ":-2\r\n"
+
+    // PX overflow with positive wall_offset_ms fails cleanly without trapping when AOF is enabled.
+    provide { std.sys.MemFs() } {
+        let aof_store = Store {}
+        let aof = aof_open("overflow.aof", .Always, 0, mut aof_store, 100, 1000)?
+        defer aof_close(move aof)
+        let session = Session {}
+        let buf = std.bytes.Bytes.new()
+        let spans: Vec<Span> = Vec.with_capacity(ARG_LIMIT)
+        let args: Vec<[u8]> = ["SET", "ov", "1", "PX", "9223372036854775500"]
+        for item in args {
+            let start = buf.len()
+            buf.push_bytes(item)
+            spans.push(Span { start, end: buf.len() })
+        }
+        let out = std.bytes.Bytes.new()
+        execute(mut aof_store, mut session, mut aof, buf, spans, 100, 900, ServerStats {}, mut out)
+        assert out.to_str()? == "-ERR invalid expire time in 'set' command\r\n"
+    }
+
+    assert run_command(mut store, 0, ["MSET", "a", "1", "b"]) == "-ERR wrong number of arguments for 'mset' command\r\n"
+    assert run_command(mut store, 0, ["MSET", "a", "1", "b", "2"]) == "+OK\r\n"
+    assert run_command(mut store, 0, ["MGET", "a", "missing", "b"]) == "*3\r\n$1\r\n1\r\n$-1\r\n$1\r\n2\r\n"
+    assert run_command(mut store, 0, ["DBSIZE"]) == ":2\r\n"
+    assert run_command(mut store, 0, ["UNLINK", "a", "missing"]) == ":1\r\n"
+    assert run_command(mut store, 0, ["DBSIZE"]) == ":1\r\n"
+    assert run_command(mut store, 0, ["BGREWRITEAOF"]) == "-ERR AOF is not enabled\r\n"
+    let info = run_command(mut store, 0, ["INFO"])
+    assert info.contains("marrow_version:0.4.0\r\n")
+    assert info.contains("db0:keys=1\r\n")
+    assert info.contains("aof_enabled:0\r\n")
+    assert run_command(mut store, 0, ["FLUSHDB"]) == "+OK\r\n"
+    assert run_command(mut store, 0, ["DBSIZE"]) == ":0\r\n"
+
+    let big: Vec<u8> = Vec.filled(BULK_LIMIT, 'a')
+    assert run_command(mut store, 0, ["SET", "big1", big]) == "+OK\r\n"
+    assert run_command(mut store, 0, ["SET", "big2", big]) == "+OK\r\n"
+    let single = run_command(mut store, 0, ["MGET", "big1"])
+    assert single.starts_with("*1\r\n$65536\r\n")
+    assert single.len() == 65550
+    assert run_command(mut store, 0, ["MGET", "big1", "big2"]) == "-ERR reply exceeds limit\r\n"
+}
+
+@derive(Copy)
+priv struct Histories {}
+
+impl verify.Model<Vec<u64>, u64> for Histories {
+    fn init(m: Self, mut out: Vec<Vec<u64>>) { out.push([]) }
+
+    fn actions(m: Self, history: Vec<u64>, mut out: Vec<u64>) {
+        if history.len() < 4 {
+            for action in 0..12 { out.push(action) }
+        }
+    }
+
+    fn step(m: Self, history: Vec<u64>, action: u64) -> Option<Vec<u64>> {
+        let next = history.clone()
+        next.push(action)
+        .Some(move next)
+    }
+
+    fn check(m: Self, history: Vec<u64>, mut broken: Vec<verify.FailureId>) {
+        if !agrees(history) {
+            broken.push(verify.FailureId.invariant("store", .Custom("command or state mismatch")))
+        }
+    }
+}
+
+priv fn agrees(history: Vec<u64>) -> bool {
+    let store = Store {}
+    let keys: Vec<str> = ["a", "b"]
+    let values: Vec<str> = ["", ""]
+    let deadlines: Vec<i64> = [0, 0]
+    let now: i64 = 9
+    // Paired actions select a key. An empty model value means absent.
+    for action in history {
+        let i = action % 2
+        let key = keys[i]
+        if action < 6 {
+            let value = if action < 2 { "x" } else if action < 4 { "9223372036854775807" } else { "0" }
+            if run_command(mut store, now, ["SET", key, value, "PX", "2"]) != "+OK\r\n" { return false }
+            values[i] = value
+            deadlines[i] = now + 2
+        } else if action < 8 {
+            if run_command(mut store, now, ["SET", key, "0"]) != "+OK\r\n" { return false }
+            values[i] = "0"
+            deadlines[i] = 0
+        } else if action < 10 {
+            let result = run_command(mut store, now, ["INCR", key])
+            if values[i] == "x" || values[i] == "9223372036854775807" {
+                if !result.starts_with("-ERR ") { return false }
+            } else {
+                let next = (std.num.parse_i64(values[i]) ?? 0) + 1
+                if result != ":$next\r\n" { return false }
+                values[i] = "$next"
+            }
+        } else if action == 10 {
+            let removed: u64 = 0
+            for value in values {
+                if value != "" { removed += 1 }
+            }
+            if run_command(mut store, now, ["DEL", "a", "b"]) != ":$removed\r\n" { return false }
+            values = ["", ""]
+            deadlines = [0, 0]
+        } else if now < 11 {
+            now += 1
+        }
+
+        for j in 0..2 {
+            if deadlines[j] > 0 && now >= deadlines[j] {
+                values[j] = ""
+                deadlines[j] = 0
+            }
+            let v = values[j]
+            let ttl = if v == "" { ":-2\r\n" } else if deadlines[j] == 0 { ":-1\r\n" } else { ":0\r\n" }
+            if run_command(mut store, now, ["TTL", keys[j]]) != ttl { return false }
+            let expected = if v == "" { "$-1\r\n" } else { "$$${v.len()}\r\n$v\r\n" }
+            if run_command(mut store, now, ["GET", keys[j]]) != expected { return false }
+            let exists = if v == "" { ":0\r\n" } else { ":1\r\n" }
+            if run_command(mut store, now, ["EXISTS", keys[j]]) != exists { return false }
+        }
+    }
+    true
+}
+
+test "bounded command histories agree with the expiry model" {
+    let spec = verify.spec<Histories, Vec<u64>, u64>(Histories {})
+    let graph = spec.explore(verify.ExploreOptions {})
+    assert graph.is_exhausted()
+    assert graph.states_len() == 22621
+}
+
+@derive(Copy)
+priv struct AofHistories {}
+
+impl verify.Model<Vec<u64>, u64> for AofHistories {
+    fn init(m: Self, mut out: Vec<Vec<u64>>) { out.push([]) }
+
+    fn actions(m: Self, history: Vec<u64>, mut out: Vec<u64>) {
+        if history.len() < 4 {
+            for action in 0..6 { out.push(action) }
+        }
+    }
+
+    fn step(m: Self, history: Vec<u64>, action: u64) -> Option<Vec<u64>> {
+        let next = history.clone()
+        next.push(action)
+        .Some(move next)
+    }
+
+    fn check(m: Self, history: Vec<u64>, mut broken: Vec<verify.FailureId>) {
+        if !aof_agrees(history) {
+            broken.push(verify.FailureId.invariant("aof", .Custom("restart state mismatch")))
+        }
+    }
+}
+
+priv fn exec_with_aof(mut store: Store, mut aof: Aof, now_ms: i64, wall_offset_ms: i64, args: Vec<[u8]>) -> str {
+    let session = Session {}
+    let buf = std.bytes.Bytes.new()
+    let spans: Vec<Span> = Vec.with_capacity(args.len())
+    for item in args {
+        let start = buf.len()
+        buf.push_bytes(item)
+        spans.push(Span { start, end: buf.len() })
+    }
+    let out = std.bytes.Bytes.new()
+    execute(mut store, mut session, mut aof, buf, spans, now_ms, wall_offset_ms, ServerStats {}, mut out)
+    out.to_str() ?? ""
+}
+
+priv fn aof_agrees(history: Vec<u64>) -> bool {
+    provide { std.sys.MemFs() } {
+        let live = Store {}
+        let now: i64 = 10
+        let wall_offset: i64 = 1000
+        try {
+            let valid = true
+            {
+                let aof = aof_open("model.aof", .Always, 0, mut live, now, now + wall_offset)?
+                defer aof_close(move aof)
+                for action in history {
+                    if action == 0 {
+                        if exec_with_aof(mut live, mut aof, now, wall_offset, ["SET", "a", "v"]) != "+OK\r\n" {
+                            valid = false
+                            break
+                        }
+                    } else if action == 1 {
+                        if exec_with_aof(mut live, mut aof, now, wall_offset, ["SET", "a", "v", "PX", "2"]) != "+OK\r\n" {
+                            valid = false
+                            break
+                        }
+                    } else if action == 2 {
+                        let _ = exec_with_aof(mut live, mut aof, now, wall_offset, ["PEXPIRE", "a", "5"])
+                    } else if action == 3 {
+                        let _ = exec_with_aof(mut live, mut aof, now, wall_offset, ["PERSIST", "a"])
+                    } else if action == 4 {
+                        let _ = exec_with_aof(mut live, mut aof, now, wall_offset, ["DEL", "a"])
+                    } else if now < 14 {
+                        now += 1
+                    }
+                }
+                aof_flush(mut aof, now)?
+            }
+            if !valid {
+                false
+            } else {
+                let restarted = Store {}
+                let aof2 = aof_open("model.aof", .Always, 0, mut restarted, now, now + wall_offset)?
+                defer aof_close(move aof2)
+                let live_get = run_command(mut live, now, ["GET", "a"])
+                let rest_get = run_command(mut restarted, now, ["GET", "a"])
+                let live_pttl = run_command(mut live, now, ["PTTL", "a"])
+                let rest_pttl = run_command(mut restarted, now, ["PTTL", "a"])
+                live_get == rest_get && live_pttl == rest_pttl && live.entries.len() == restarted.entries.len()
+            }
+        } catch {
+            CorruptLog { .. } => false,
+            AofError { .. } => false,
+            std.sys.IoError { .. } => false,
+        }
+    }
+}
+
+test "bounded AOF command histories match after restart" {
+    let spec = verify.spec<AofHistories, Vec<u64>, u64>(AofHistories {})
+    let graph = spec.explore(verify.ExploreOptions {})
+    assert graph.is_exhausted()
+    assert graph.states_len() == 1555
+}
+
+@budget(max_heap_allocs: 0)
+priv fn run_hot_zero_alloc(
+    mut store: Store,
+    mut session: Session,
+    mut aof: Aof,
+    mut spans: Vec<Span>,
+    mut out: std.bytes.Bytes,
+) -> bool {
+    let wire = "*1\r\n$4\r\nPING\r\n*2\r\n$4\r\nECHO\r\n$2\r\nhi\r\n*2\r\n$3\r\nGET\r\n$1\r\nk\r\n*2\r\n$3\r\nGET\r\n$1\r\nz\r\n*3\r\n$3\r\nSET\r\n$1\r\nk\r\n$1\r\n5\r\n*2\r\n$4\r\nINCR\r\n$1\r\nk\r\n*2\r\n$4\r\nDECR\r\n$1\r\nk\r\n*2\r\n$3\r\nTTL\r\n$1\r\nk\r\n*2\r\n$4\r\nPTTL\r\n$1\r\nk\r\n*2\r\n$6\r\nEXISTS\r\n$1\r\nk\r\n"
+    let at: u64 = 0
+    out.clear()
+    for _ in 0..10 {
+        let ok = try {
+            read_frame(wire, mut at, mut spans)?
+            execute(mut store, mut session, mut aof, wire, spans, 0, 0, ServerStats {}, mut out)
+            true
+        } catch {
+            Incomplete {} => false,
+            Invalid {} => false,
+        }
+        if !ok { return false }
+    }
+    at == wire.len()
+}
+
+test "hot path commands perform zero heap allocations" {
+    provide { std.sys.MemFs() } {
+        let store = Store {}
+        let session = Session {}
+        let aof = aof_disabled()
+        defer aof_close(move aof)
+        let spans: Vec<Span> = Vec.with_capacity(ARG_LIMIT)
+        let out = std.bytes.Bytes.with_capacity(256)
+        set(mut store, "k", "1234567890", NO_EXPIRY)
+        assert run_hot_zero_alloc(mut store, mut session, mut aof, mut spans, mut out)
+        assert out.to_str()? == "+PONG\r\n$2\r\nhi\r\n$10\r\n1234567890\r\n$-1\r\n+OK\r\n:6\r\n:5\r\n:-1\r\n:-1\r\n:1\r\n"
+    }
+}

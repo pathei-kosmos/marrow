@@ -1,0 +1,495 @@
+namespace marrow
+
+const DEFAULT_MAX_CLIENTS: u64 = 1024
+priv const SIGNAL_TOKEN: u64 = std.u64.MAX
+priv const INPUT_LIMIT: u64 = 131072
+priv const READ_CHUNK: u64 = 65536
+priv const OUTPUT_LIMIT: u64 = 131072
+priv const COMMAND_LIMIT: u64 = 64
+priv const ACCEPT_LIMIT: u64 = 16
+priv const RECLAIM_MS: i64 = 10
+priv const RETRY_MS: i64 = 100
+
+@derive(Copy)
+priv enum Next {
+    Read
+    Resume
+    Close
+}
+
+priv struct Client {
+    session: Session = Session {},
+    input: std.bytes.Bytes = std.bytes.Bytes.new(),
+    output: std.bytes.Bytes = std.bytes.Bytes.new(),
+    sent: u64 = 0,
+    next: Next = .Read,
+}
+
+priv struct Server {
+    store: Store = Store {},
+    spans: Vec<Span> = Vec.with_capacity(ARG_LIMIT),
+    clients: Map<i32, Client> = Map.new(),
+    next_id: u64 = 1,
+    reclaim_at_ms: i64 = 0,
+    retry_at_ms: i64 = 0,
+    max_clients: u64 = DEFAULT_MAX_CLIENTS,
+    started_at_ms: i64 = 0,
+    has_signal_fd: bool = false,
+}
+
+fn now_ms() -> i64 needs { std.sys.Clock } {
+    (std.sys.Clock.now() / 1000000).to_i64()
+}
+
+fn wall_ms() -> i64 needs { std.sys.Clock } {
+    std.sys.Clock.wall().ns / 1000000
+}
+
+priv fn reply(
+    mut store: Store,
+    mut session: Session,
+    mut aof: Aof,
+    mut spans: Vec<Span>,
+    mut input: std.bytes.Bytes,
+    now: i64,
+    wall_offset_ms: i64,
+    stats: ServerStats,
+    mut output: std.bytes.Bytes,
+) -> Next {
+    let at: u64 = 0
+    for _ in 0..COMMAND_LIMIT {
+        if at == input.len() || (output.len() > 0 && output.len() + MAX_REPLY > OUTPUT_LIMIT) { break }
+        let start = at
+        try {
+            read_frame(input, mut at, mut spans)?
+            execute(mut store, mut session, mut aof, input, spans, now, wall_offset_ms, stats, mut output)
+        } catch {
+            Incomplete {} => {
+                input.consume(start)
+                return if input.len() >= INPUT_LIMIT { .Close } else { .Read }
+            },
+            Invalid {} => return .Close,
+        }
+    }
+    input.consume(at)
+    if input.len() == 0 { .Read } else { .Resume }
+}
+
+priv fn wants_write(client: Client) -> bool {
+    // Writable readiness also schedules buffered frames without another read.
+    client.output.len() > 0 || client.next is .Resume
+}
+
+priv fn transfer(
+    mut store: Store,
+    mut aof: Aof,
+    mut spans: Vec<Span>,
+    fd: std.os.Fd,
+    mut client: Client,
+    now: i64,
+    wall_offset_ms: i64,
+    stats: ServerStats,
+) -> bool needs { std.sys.Fs, std.sys.Net } fails { std.sys.IoError, AofError } {
+    if client.output.len() == 0 {
+        if client.next is .Read {
+            let avail = INPUT_LIMIT - client.input.len()
+            let room = if avail < READ_CHUNK { avail } else { READ_CHUNK }
+            if std.sys.Net.recv_upto(fd, mut client.input, room)? == 0 { return false }
+        }
+        client.next = reply(mut store, mut client.session, mut aof, mut spans, mut client.input, now, wall_offset_ms, stats, mut client.output)
+        aof_flush(mut aof, now)?
+        if aof.compact_requested {
+            aof_compact(mut aof, mut store, now, now + wall_offset_ms)?
+        }
+    }
+    if client.output.len() > 0 {
+        let sent = std.sys.Net.send_from(fd, client.output, client.sent)?
+        if sent == 0 { return false }
+        client.sent += sent
+        if client.sent < client.output.len() { return true }
+        client.sent = 0
+        client.output.clear()
+    }
+    !(client.next is .Close)
+}
+
+priv fn update(
+    mut store: Store,
+    mut aof: Aof,
+    mut spans: Vec<Span>,
+    mut poll: std.sys.Poller,
+    mut clients: Map<i32, Client>,
+    token: std.sys.Token,
+    now: i64,
+    wall_offset_ms: i64,
+    stats: ServerStats,
+) needs { std.sys.Fs, std.sys.Net, std.sys.Poll } fails { AofError } {
+    let raw = token.raw.to_i32()
+    let idx = try { clients.index_of(raw)? } catch { std.NotFound {} => return }
+    // The map cannot hold linear descriptors. Restore ownership while servicing this client.
+    let fd = std.os.from_raw(raw)
+    errdefer std.sys.Net.close_quiet(move fd)
+    let entries = clients.values_view_mut()
+    let writing = wants_write(entries[idx])
+    let open = try { transfer(mut store, mut aof, mut spans, fd, mut entries[idx], now, wall_offset_ms, stats)? } catch {
+        AofError { message } => fail AofError { message },
+        err => err.kind is .WouldBlock || err.is_interrupted(),
+    }
+    let pending = wants_write(entries[idx])
+    if open && writing != pending {
+        let interest = if pending { std.sys.Interest.of(.Writable) } else { std.sys.Interest.of(.Readable) }
+        open = try {
+            std.sys.Poll.modify(mut poll, raw, token, interest)?
+            true
+        } catch { std.sys.IoError { .. } => false }
+    }
+    if open {
+        let _ = std.os.into_raw(move fd)
+    } else {
+        let _ = clients.remove(raw)
+        std.sys.Poll.deregister(mut poll, raw) ?? ()
+        std.sys.Net.close_quiet(move fd)
+    }
+}
+
+priv fn watch(mut poll: std.sys.Poller, fd: std.os.Fd) needs { std.sys.Poll } fails { std.sys.IoError } {
+    let raw = fd.borrow().raw_fd()
+    let token = std.sys.Token { raw: raw.to_u64() }
+    std.sys.Poll.register(mut poll, raw, token, std.sys.Interest.of(.Readable))?
+}
+
+priv fn accept(listener: std.os.Fd, mut poll: std.sys.Poller, mut server: Server) -> bool needs { std.sys.Net, std.sys.Poll } fails { std.sys.IoError } {
+    let fd = try { std.sys.Net.accept_nonblocking(listener)? } catch {
+        err => {
+            if err.kind is .WouldBlock || err.is_interrupted() { return false }
+            if err.kind is .Other(code) {
+                if code == std.os.ECONNABORTED { return false }
+            }
+            fail err
+        },
+    }
+    errdefer std.sys.Net.close_quiet(move fd)
+    watch(mut poll, fd)?
+    let id = server.next_id
+    server.next_id += 1
+    server.clients.insert(std.os.into_raw(move fd), Client { session: Session { id } })
+    true
+}
+
+fn serve(
+    listener: std.os.Fd,
+    move store: Store,
+    mut aof: Aof,
+    max_clients: u64,
+    signals: std.sys.SignalWatcher,
+) needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Signals } fails { std.sys.IoError, AofError } {
+    std.sys.Net.set_nonblocking(listener, true)?
+    if std.sys.Net.native_fd(listener) is .Some(nfd) {
+        if std.sys.Uring.open(nfd) is .Some(ring) {
+            serve_uring(listener, move ring, move store, mut aof, max_clients, signals)?
+            return
+        }
+    }
+    serve_poll(listener, move store, mut aof, max_clients, signals)?
+}
+
+priv fn serve_poll(
+    listener: std.os.Fd,
+    move store: Store,
+    mut aof: Aof,
+    max_clients: u64,
+    signals: std.sys.SignalWatcher,
+) needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Signals } fails { std.sys.IoError, AofError } {
+    let poll = std.sys.Poll.open()?
+    defer std.sys.Poll.close(mut poll) ?? ()
+    watch(mut poll, listener)?
+    let has_signal_fd = false
+    if std.sys.Signals.poll_fd(signals) is .Some(sig_fd) {
+        std.sys.Poll.register(mut poll, sig_fd.raw_fd(), std.sys.Token { raw: SIGNAL_TOKEN }, std.sys.Interest.of(.Readable))?
+        has_signal_fd = true
+    }
+    let server = Server { store, max_clients, started_at_ms: now_ms(), has_signal_fd }
+    defer close_clients(server.clients)
+    let ready = Vec.with_capacity(std.sys.POLL_BATCH)
+    while poll_once(mut server, mut aof, listener, mut poll, mut ready, signals)? {}
+}
+
+@cold
+priv fn poll_housekeeping(
+    mut server: Server,
+    mut aof: Aof,
+    listener: std.os.Fd,
+    mut poll: std.sys.Poller,
+    now: i64,
+    wall_offset_ms: i64,
+) needs { std.sys.Fs, std.sys.Poll } fails { std.sys.IoError, AofError } {
+    if now >= server.reclaim_at_ms {
+        reclaim(mut server.store, now)
+        server.reclaim_at_ms = now + RECLAIM_MS
+    }
+    aof_tick(mut aof, now)?
+    aof_maybe_compact(mut aof, mut server.store, now, now + wall_offset_ms)?
+    if server.retry_at_ms != 0 && now >= server.retry_at_ms {
+        watch(mut poll, listener)?
+        server.retry_at_ms = 0
+    }
+}
+
+@cold
+priv fn accept_ready(
+    listener: std.os.Fd,
+    mut poll: std.sys.Poller,
+    mut server: Server,
+    now: i64,
+) needs { std.sys.Net, std.sys.Poll } fails { std.sys.IoError } {
+    if server.clients.len() >= server.max_clients {
+        std.sys.Poll.deregister_fd(mut poll, listener.borrow())?
+        server.retry_at_ms = now + RETRY_MS
+    } else {
+        try {
+            for _ in 0..ACCEPT_LIMIT {
+                if server.clients.len() >= server.max_clients { break }
+                if !accept(listener, mut poll, mut server)? { break }
+            }
+        } catch {
+            std.sys.IoError { .. } => {
+                // A full descriptor table leaves the listener continuously readable.
+                std.sys.Poll.deregister_fd(mut poll, listener.borrow())?
+                server.retry_at_ms = now + RETRY_MS
+            },
+        }
+    }
+}
+
+priv fn poll_once(
+    mut server: Server,
+    mut aof: Aof,
+    listener: std.os.Fd,
+    mut poll: std.sys.Poller,
+    mut ready: Vec<std.sys.PollEvent>,
+    signals: std.sys.SignalWatcher,
+) -> bool needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Signals } fails { std.sys.IoError, AofError } {
+    let _ = std.sys.Poll.wait(mut poll, mut ready, .Some(RETRY_MS.to_u64() * 1000000))?
+    if !server.has_signal_fd && std.sys.Signals.try_recv(signals)? is .Some(_) { return false }
+    let now = now_ms()
+    let wall_offset_ms = if aof_enabled(aof) { wall_ms() - now } else { 0 }
+    let elapsed_s = (now - server.started_at_ms) / 1000
+    let stats = ServerStats { clients: server.clients.len(), uptime_s: if elapsed_s < 0 { 0 } else { elapsed_s } }
+    if now >= server.reclaim_at_ms || aof.dirty || aof.compact_requested || (server.retry_at_ms != 0 && now >= server.retry_at_ms) {
+        poll_housekeeping(mut server, mut aof, listener, mut poll, now, wall_offset_ms)?
+    }
+    for event in ready {
+        if event.token.raw == SIGNAL_TOKEN {
+            if std.sys.Signals.try_recv(signals)? is .Some(_) { return false }
+            continue
+        }
+        if event.token.raw == listener.borrow().raw_fd().to_u64() {
+            accept_ready(listener, mut poll, mut server, now)?
+        } else {
+            update(mut server.store, mut aof, mut server.spans, mut poll, mut server.clients, event.token, now, wall_offset_ms, stats)?
+        }
+    }
+    if !server.has_signal_fd && std.sys.Signals.try_recv(signals)? is .Some(_) { false } else { true }
+}
+
+priv fn close_clients(clients: Map<i32, Client>) needs { std.sys.Net } {
+    for raw in clients.keys_view() {
+        std.sys.Net.close_quiet(std.os.from_raw(raw))
+    }
+}
+
+test "a partial request leaves another client free to pipeline" {
+    provide { std.sys.MemFs(), std.sim.SimClockStore(), std.sim.SimTapeStore(), std.sim.SimNetStore(), std.sim.SimClock, std.sim.SimNet, std.sim.SimPoll, std.sys.Signals.Test() } {
+        let addr = std.sys.SocketAddr.localhost(6380)
+        let listener = std.sys.Net.listen(addr, std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        std.sys.Net.set_nonblocking(listener, true)?
+        let poll = std.sys.Poll.open()?
+        defer std.sys.Poll.close(mut poll) ?? ()
+        let signals = std.sys.Signals.open([.Int, .Term])?
+        defer std.sys.Signals.close(move signals) ?? ()
+        let server = Server {}
+        let aof = aof_disabled()
+        defer aof_close(move aof)
+        defer close_clients(server.clients)
+        watch(mut poll, listener)?
+        let ready = Vec.with_capacity(std.sys.POLL_BATCH)
+
+        let first = std.sys.Net.connect(addr, .None)?
+        defer std.sys.Net.close_quiet(move first)
+        assert poll_once(mut server, mut aof, listener, mut poll, mut ready, signals)?
+        std.sys.Net.send(first, "*1\r\n$4\r\nPI")?
+        assert poll_once(mut server, mut aof, listener, mut poll, mut ready, signals)?
+
+        let second = std.sys.Net.connect(addr, .None)?
+        defer std.sys.Net.close_quiet(move second)
+        assert poll_once(mut server, mut aof, listener, mut poll, mut ready, signals)?
+        let pipeline = std.bytes.Bytes.new()
+        for _ in 0..COMMAND_LIMIT + 1 { pipeline.push_str("*1\r\n$4\r\nPING\r\n") }
+        std.sys.Net.send(second, pipeline)?
+        // Receive the whole request buffer, then send just one byte.
+        std.sim.TapeCtrl.load([0, 1])
+        std.sim.NetCtrl.set_faults(std.sim.NetFaults { short_io: true })
+        assert poll_once(mut server, mut aof, listener, mut poll, mut ready, signals)?
+        std.sim.NetCtrl.set_faults(std.sim.NetFaults {})
+        assert std.sys.Net.readable(second)? == 1
+
+        std.sys.Net.send(first, "NG\r\n")?
+        assert poll_once(mut server, mut aof, listener, mut poll, mut ready, signals)?
+        let replies = std.bytes.Bytes.new()
+        assert std.sys.Net.recv_upto(first, mut replies, 64)? == 7
+        assert replies.to_str()? == "+PONG\r\n"
+        assert std.sys.Net.readable(second)? == COMMAND_LIMIT * 7
+        assert poll_once(mut server, mut aof, listener, mut poll, mut ready, signals)?
+        replies.clear()
+        let expected = ""
+        for _ in 0..COMMAND_LIMIT + 1 { expected.push("+PONG\r\n") }
+        while replies.len() < expected.len() {
+            assert std.sys.Net.recv_upto(second, mut replies, 1024)? > 0
+        }
+        assert replies.to_str()? == expected
+    }
+}
+
+test "disconnecting a slow or mid-frame client leaves other clients moving" {
+    provide { std.sys.MemFs(), std.sim.SimClockStore(), std.sim.SimTapeStore(), std.sim.SimNetStore(), std.sim.SimClock, std.sim.SimNet, std.sim.SimPoll, std.sys.Signals.Test() } {
+        let addr = std.sys.SocketAddr.localhost(6380)
+        let listener = std.sys.Net.listen(addr, std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        std.sys.Net.set_nonblocking(listener, true)?
+        let poll = std.sys.Poll.open()?
+        defer std.sys.Poll.close(mut poll) ?? ()
+        let signals = std.sys.Signals.open([.Int, .Term])?
+        defer std.sys.Signals.close(move signals) ?? ()
+        let server = Server {}
+        let aof = aof_disabled()
+        defer aof_close(move aof)
+        defer close_clients(server.clients)
+        watch(mut poll, listener)?
+        let ready = Vec.with_capacity(std.sys.POLL_BATCH)
+
+        {
+            let first = std.sys.Net.connect(addr, .None)?
+            defer std.sys.Net.close_quiet(move first)
+            assert poll_once(mut server, mut aof, listener, mut poll, mut ready, signals)?
+            std.sys.Net.send(first, "*1\r\n$4\r\nPI")?
+            assert poll_once(mut server, mut aof, listener, mut poll, mut ready, signals)?
+        }
+        assert poll_once(mut server, mut aof, listener, mut poll, mut ready, signals)?
+
+        {
+            let second = std.sys.Net.connect(addr, .None)?
+            defer std.sys.Net.close_quiet(move second)
+            assert poll_once(mut server, mut aof, listener, mut poll, mut ready, signals)?
+            std.sys.Net.send(second, "*1\r\n$4\r\nPING\r\n*1\r\n$4\r\nPING\r\n")?
+            std.sim.TapeCtrl.load([0, 1])
+            std.sim.NetCtrl.set_faults(std.sim.NetFaults { short_io: true })
+            assert poll_once(mut server, mut aof, listener, mut poll, mut ready, signals)?
+            std.sim.NetCtrl.set_faults(std.sim.NetFaults {})
+        }
+        assert poll_once(mut server, mut aof, listener, mut poll, mut ready, signals)?
+
+        let third = std.sys.Net.connect(addr, .None)?
+        defer std.sys.Net.close_quiet(move third)
+        assert poll_once(mut server, mut aof, listener, mut poll, mut ready, signals)?
+        std.sys.Net.send(third, "*2\r\n$6\r\nCLIENT\r\n$2\r\nID\r\n*1\r\n$4\r\nPING\r\n")?
+        assert poll_once(mut server, mut aof, listener, mut poll, mut ready, signals)?
+        let replies = std.bytes.Bytes.new()
+        assert std.sys.Net.recv_upto(third, mut replies, 64)? == 11
+        assert replies.to_str()? == ":3\r\n+PONG\r\n"
+        assert server.clients.len() == 1
+    }
+}
+
+test "SIGINT stops the poll loop cleanly" {
+    provide { std.sys.MemFs(), std.sim.SimClockStore(), std.sim.SimTapeStore(), std.sim.SimNetStore(), std.sim.SimClock, std.sim.SimNet, std.sim.SimPoll, std.sys.Signals.Test() } {
+        let addr = std.sys.SocketAddr.localhost(6380)
+        let listener = std.sys.Net.listen(addr, std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        std.sys.Net.set_nonblocking(listener, true)?
+        let poll = std.sys.Poll.open()?
+        defer std.sys.Poll.close(mut poll) ?? ()
+        let signals = std.sys.Signals.open([.Int, .Term])?
+        defer std.sys.Signals.close(move signals) ?? ()
+        let server = Server {}
+        let aof = aof_disabled()
+        defer aof_close(move aof)
+        defer close_clients(server.clients)
+        watch(mut poll, listener)?
+        let ready = Vec.with_capacity(std.sys.POLL_BATCH)
+
+        std.sys.Signals.Test.inject(.Int)
+        assert !(poll_once(mut server, mut aof, listener, mut poll, mut ready, signals)?)
+    }
+}
+
+test "a pipelined binary SET survives every split and buffer reuse" {
+    let wire = "*3\r\n$3\r\nsEt\r\n$2\r\nk\0\r\n$4\r\nv\0\r\n\r\n"
+    provide { std.sys.MemFs() } {
+        for split in 0..wire.len() {
+            let store = Store {}
+            let session = Session {}
+            let aof = aof_disabled()
+            defer aof_close(move aof)
+            let spans: Vec<Span> = Vec.with_capacity(ARG_LIMIT)
+            let input = std.bytes.Bytes.new()
+            let output = std.bytes.Bytes.new()
+            input.push_str("*1\r\n$4\r\nPING\r\n")
+            input.push_str(wire[0..split])
+            assert reply(mut store, mut session, mut aof, mut spans, mut input, 0, 0, ServerStats {}, mut output) is .Read
+            assert output.to_str()? == "+PONG\r\n"
+            assert store.entries.is_empty()
+            input.push_str(wire[split..wire.len()])
+            assert reply(mut store, mut session, mut aof, mut spans, mut input, 0, 0, ServerStats {}, mut output) is .Read
+            input.push_str("*2\r\n$3\r\nGET\r\n$2\r\nk\0\r\n")
+            assert reply(mut store, mut session, mut aof, mut spans, mut input, 0, 0, ServerStats {}, mut output) is .Read
+            assert output.to_str()? == "+PONG\r\n+OK\r\n$4\r\nv\0\r\n\r\n"
+            assert input.len() == 0
+        }
+    }
+}
+
+test "command errors preserve framing but a bad bulk terminator closes the connection" {
+    provide { std.sys.MemFs() } {
+        let store = Store {}
+        let session = Session {}
+        let aof = aof_disabled()
+        defer aof_close(move aof)
+        let spans: Vec<Span> = Vec.with_capacity(ARG_LIMIT)
+        let input = std.bytes.Bytes.new()
+        let output = std.bytes.Bytes.new()
+        input.push_str("*2\r\n$4\r\nPING\r\n$3\r\n\0\r\n\r\n")
+        input.push_str("*1\r\n$3\r\nBAD\r\n*1\r\n$4\r\nPING\r\n")
+        input.push_str("*1\r\n$4\r\nPING!\n")
+        assert reply(mut store, mut session, mut aof, mut spans, mut input, 0, 0, ServerStats {}, mut output) is .Close
+        assert output.to_str()? == "$3\r\n\0\r\n\r\n-ERR unknown command\r\n+PONG\r\n"
+    }
+}
+
+test "large replies stop at the byte budget before the command limit" {
+    provide { std.sys.MemFs() } {
+        let store = Store {}
+        let session = Session {}
+        let aof = aof_disabled()
+        defer aof_close(move aof)
+        let spans: Vec<Span> = Vec.with_capacity(ARG_LIMIT)
+        let key: Vec<u8> = []
+        store.entries.insert(move key, Entry { value: Vec.filled(BULK_LIMIT, 0u8), expires_at_ms: NO_EXPIRY })
+        let input = std.bytes.Bytes.new()
+        let output = std.bytes.Bytes.new()
+        for _ in 0..3 { input.push_str("*2\r\n$3\r\nGET\r\n$0\r\n\r\n") }
+        let sent: u64 = 0
+        let turns: u64 = 0
+        while true {
+            let next = reply(mut store, mut session, mut aof, mut spans, mut input, 0, 0, ServerStats {}, mut output)
+            assert output.len() <= OUTPUT_LIMIT
+            sent += output.len()
+            turns += 1
+            output.clear()
+            if next is .Read { break }
+            assert next is .Resume
+        }
+        assert turns > 1
+        assert sent == 3 * (BULK_LIMIT + 10)
+    }
+}

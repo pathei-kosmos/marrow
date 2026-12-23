@@ -1,0 +1,272 @@
+namespace marrow
+
+const NO_EXPIRY: i64 = std.i64.MIN
+
+struct Entry {
+    value: Vec<u8>,
+    expires_at_ms: i64,
+}
+
+struct Store {
+    entries: std.SecureMap<Vec<u8>, Entry> = std.SecureMap.with_key(std.crypto.SipKey.from_bytes([0u8; 16])),
+    sip_key: std.crypto.SipKey = std.crypto.SipKey.from_bytes([0u8; 16]),
+    cursor: u64 = 0,
+    peak_len: u64 = 0,
+}
+
+fn store_new() -> Store needs { std.sys.Random } fails { std.os.Errno } {
+    let sip_key = std.crypto.SipKey.random()?
+    Store { entries: std.SecureMap.with_key(sip_key), sip_key }
+}
+
+priv fn expired(entry: Entry, now_ms: i64) -> bool {
+    entry.expires_at_ms != NO_EXPIRY && now_ms >= entry.expires_at_ms
+}
+
+@cold
+priv fn maybe_shrink(mut store: Store) {
+    let count = store.entries.len()
+    if count == 0 && store.peak_len >= 64 {
+        store.entries = std.SecureMap.with_key(store.sip_key)
+        store.peak_len = 0
+        store.cursor = 0
+    } else if store.peak_len >= 4096 && count * 4 < store.peak_len {
+        let fresh: std.SecureMap<Vec<u8>, Entry> = std.SecureMap.with_key_and_capacity(store.sip_key, count * 2)
+        let old = std.mem.replace(mut store.entries, move fresh)
+        while !old.is_empty() {
+            let last = old.len() - 1
+            let key = old.keys_view()[last].clone()
+            if old.remove(key.clone()) is .Some(entry) {
+                store.entries.insert(move key, move entry)
+            }
+        }
+        store.peak_len = store.entries.len()
+        store.cursor = 0
+    }
+}
+
+fn remove_key(mut store: Store, key: [u8]) -> bool {
+    let removed = store.entries.remove(key.to_vec()) is .Some(_)
+    if removed { maybe_shrink(mut store) }
+    removed
+}
+
+fn clear(mut store: Store) {
+    store.entries = std.SecureMap.with_key(store.sip_key)
+    store.cursor = 0
+    store.peak_len = 0
+}
+
+fn lookup(mut store: Store, key: [u8], now_ms: i64) -> Option<u64> {
+    let .Some(i) = store.entries.index_of_slice_opt(key) else { return .None }
+    if !expired(store.entries.values_view()[i], now_ms) { return .Some(i) }
+    let _ = remove_key(mut store, key)
+    .None
+}
+
+fn reclaim(mut store: Store, now_ms: i64) {
+    // Scan backwards so new inserts cannot extend the current sweep.
+    if store.cursor == 0 || store.cursor > store.entries.len() {
+        store.cursor = store.entries.len()
+    }
+    let removed = false
+    for _ in 0..64 {
+        if store.cursor == 0 { break }
+        store.cursor -= 1
+        if expired(store.entries.values_view()[store.cursor], now_ms) {
+            let key = store.entries.keys_view()[store.cursor].clone()
+            let _ = store.entries.remove(key)
+            removed = true
+        }
+    }
+    if removed { maybe_shrink(mut store) }
+}
+
+fn purge_expired(mut store: Store, now_ms: i64) {
+    let removed = false
+    let i = store.entries.len()
+    while i > 0 {
+        i -= 1
+        if expired(store.entries.values_view()[i], now_ms) {
+            let key = store.entries.keys_view()[i].clone()
+            let _ = store.entries.remove(key)
+            removed = true
+        }
+    }
+    if removed { maybe_shrink(mut store) }
+}
+
+@inline
+fn update_entry(mut store: Store, i: u64, value: [u8], expires_at_ms: i64) {
+    let entries = store.entries.values_view_mut()
+    let cap = entries[i].value.cap()
+    if value.len() <= cap && cap <= value.len() * 2 + 256 {
+        entries[i].value.clear()
+        entries[i].value.push_bytes(value)
+    } else {
+        entries[i].value = value.to_vec()
+    }
+    entries[i].expires_at_ms = expires_at_ms
+}
+
+fn set(mut store: Store, key: [u8], value: [u8], expires_at_ms: i64) {
+    if store.entries.index_of_slice_opt(key) is .Some(i) {
+        update_entry(mut store, i, value, expires_at_ms)
+    } else {
+        store.entries.insert(key.to_vec(), Entry { value: value.to_vec(), expires_at_ms })
+        if store.entries.len() > store.peak_len {
+            store.peak_len = store.entries.len()
+        }
+    }
+}
+
+@derive(Copy)
+struct InvalidInteger {}
+
+fn integer(bytes: [u8]) -> i64 fails { InvalidInteger } {
+    if bytes.len() == 0 || bytes[0] == '+' { fail InvalidInteger {} }
+    if bytes.len() > 1 && (bytes[0] == '0' || (bytes[0] == '-' && bytes[1] == '0')) {
+        fail InvalidInteger {}
+    }
+    try { std.num.parse_i64_bytes(bytes)? } catch { _ => fail InvalidInteger {} }
+}
+
+@derive(Copy)
+struct CounterResult {
+    value: i64,
+    expires_at_ms: i64,
+    index: u64,
+}
+
+@derive(Copy)
+enum ExpireOutcome {
+    Missing,
+    Deleted,
+    Updated(i64),
+}
+
+fn add(mut store: Store, key: [u8], delta: i64, subtract: bool, now_ms: i64) -> CounterResult fails { InvalidInteger, std.Overflow } {
+    let index = lookup(mut store, key, now_ms)
+    let current = if index is .Some(i) { integer(store.entries.values_view()[i].value)? } else { 0 }
+    let next = if subtract { current.checked_sub(delta)? } else { current.checked_add(delta)? }
+    if index is .Some(i) {
+        let entries = store.entries.values_view_mut()
+        entries[i].value.clear()
+        entries[i].value.push_i64(next)
+        CounterResult { value: next, expires_at_ms: entries[i].expires_at_ms, index: i }
+    } else {
+        let value: Vec<u8> = Vec.with_capacity_u8(20)
+        value.push_i64(next)
+        let idx = store.entries.put(key.to_vec(), Entry { value, expires_at_ms: NO_EXPIRY })
+        if store.entries.len() > store.peak_len {
+            store.peak_len = store.entries.len()
+        }
+        CounterResult { value: next, expires_at_ms: NO_EXPIRY, index: idx }
+    }
+}
+
+fn set_expiry_at(mut store: Store, key: [u8], expires_at_ms: i64) {
+    if store.entries.index_of_slice_opt(key) is .Some(i) {
+        store.entries.with_value_mut(i) { mut entry => entry.expires_at_ms = expires_at_ms }
+    }
+}
+
+@derive(Copy)
+struct InvalidExpiry {}
+
+fn deadline_checked(now_ms: i64, duration: i64, unit_ms: i64, wall_offset_ms: i64, check_wall: bool) -> i64 fails { InvalidExpiry } {
+    try {
+        let ttl_ms = duration.checked_mul(unit_ms)?
+        let end = now_ms.checked_add(ttl_ms)?
+        if end == NO_EXPIRY { fail InvalidExpiry {} }
+        if check_wall {
+            let _ = end.checked_add(wall_offset_ms)?
+        }
+        end
+    } catch { std.Overflow {} => fail InvalidExpiry {}, InvalidExpiry {} => fail InvalidExpiry {} }
+}
+
+fn pttl(mut store: Store, key: [u8], now_ms: i64) -> i64 {
+    let .Some(i) = lookup(mut store, key, now_ms) else { return -2 }
+    let end = store.entries.values_view()[i].expires_at_ms
+    if end == NO_EXPIRY { return -1 }
+    end - now_ms
+}
+
+fn ttl(mut store: Store, key: [u8], now_ms: i64) -> i64 {
+    let .Some(i) = lookup(mut store, key, now_ms) else { return -2 }
+    let end = store.entries.values_view()[i].expires_at_ms
+    if end == NO_EXPIRY { return -1 }
+    let remaining = end - now_ms
+    remaining / 1000 + (remaining % 1000 + 500) / 1000
+}
+
+fn persist(mut store: Store, key: [u8], now_ms: i64) -> bool {
+    let .Some(i) = lookup(mut store, key, now_ms) else { return false }
+    let current = store.entries.values_view()[i].expires_at_ms
+    if current == NO_EXPIRY { return false }
+    store.entries.with_value_mut(i) { mut entry => entry.expires_at_ms = NO_EXPIRY }
+    true
+}
+
+fn expire(
+    mut store: Store,
+    key: [u8],
+    duration: i64,
+    unit_ms: i64,
+    now_ms: i64,
+    wall_offset_ms: i64,
+    check_wall: bool,
+) -> ExpireOutcome fails { InvalidExpiry } {
+    let end = deadline_checked(now_ms, duration, unit_ms, wall_offset_ms, check_wall)?
+    let .Some(i) = lookup(mut store, key, now_ms) else { return .Missing }
+    if end <= now_ms {
+        let _ = remove_key(mut store, key)
+        .Deleted
+    } else {
+        store.entries.with_value_mut(i) { mut entry => entry.expires_at_ms = end }
+        .Updated(end)
+    }
+}
+
+test "idle expiry reclaims a bounded batch without skipping moved entries" {
+    let store = Store {}
+    for i in 0..65 {
+        let key: Vec<u8> = [i.to_u8()]
+        store.entries.insert(move key, Entry { value: [], expires_at_ms: 10 })
+    }
+    reclaim(mut store, 10)
+    assert store.entries.len() == 1
+    reclaim(mut store, 10)
+    assert store.entries.is_empty()
+}
+
+test "expiry revisits an old key while inserts outpace scanning" {
+    let store = Store {}
+    for batch in 0..7 {
+        for i in 0..100 {
+            let key: Vec<u8> = [batch.to_u8(), i.to_u8()]
+            store.entries.insert(move key, Entry { value: [], expires_at_ms: if batch == 0 { 1 } else { NO_EXPIRY } })
+        }
+        reclaim(mut store, batch.to_i64())
+    }
+    assert store.entries.len() == 600
+}
+
+test "deleting all keys shrinks peak capacity cleanly" {
+    let store = Store {}
+    for i in 0..5000 {
+        let key = std.bytes.Bytes.new()
+        key.push_u64(i)
+        set(mut store, key, "v", NO_EXPIRY)
+    }
+    assert store.entries.len() == 5000
+    assert store.peak_len == 5000
+    for i in 0..5000 {
+        let key = std.bytes.Bytes.new()
+        key.push_u64(i)
+        assert remove_key(mut store, key)
+    }
+    assert store.entries.is_empty()
+    assert store.peak_len == 0
+}

@@ -1,0 +1,642 @@
+namespace marrow
+
+struct Session {
+    id: u64 = 1,
+    name: Vec<u8> = [],
+}
+
+@derive(Copy)
+struct ServerStats {
+    clients: u64 = 0,
+    uptime_s: i64 = 0,
+}
+
+@derive(Copy)
+priv enum Cmd {
+    Ping,
+    Echo,
+    Select,
+    Hello,
+    Client,
+    Set,
+    Get,
+    Ttl,
+    Pttl,
+    Expire,
+    Pexpire,
+    Persist,
+    Mget,
+    Mset,
+    Del,
+    Unlink,
+    Exists,
+    Incr,
+    Decr,
+    IncrBy,
+    DecrBy,
+    Dbsize,
+    Flushdb,
+    Info,
+    Bgrewriteaof,
+    Unknown,
+}
+
+// `lower` must contain only lowercase ASCII letters ('a'..'z').
+@inline
+@overflow(wrap)
+priv fn eq_letters(a: [u8], lower: str) -> bool {
+    let lb: [u8] = lower
+    if a.len() != lb.len() { return false }
+    for i in 0..lb.len() {
+        if (a[i] | 32u8) != lb[i] { return false }
+    }
+    true
+}
+
+priv fn eq_ascii_ci(a: [u8], lower: str) -> bool {
+    let lb: [u8] = lower
+    if a.len() != lb.len() { return false }
+    for i in 0..lb.len() {
+        let c = a[i]
+        let lowered = if c >= 'A' && c <= 'Z' { c + 32u8 } else { c }
+        if lowered != lb[i] { return false }
+    }
+    true
+}
+
+@inline
+@overflow(wrap)
+priv fn classify(b: [u8]) -> Cmd {
+    let n = b.len()
+    if n == 3 {
+        if eq_letters(b, "get") { .Get }
+        else if eq_letters(b, "set") { .Set }
+        else if eq_letters(b, "ttl") { .Ttl }
+        else if eq_letters(b, "del") { .Del }
+        else { .Unknown }
+    } else if n == 4 {
+        if eq_letters(b, "incr") { .Incr }
+        else if eq_letters(b, "decr") { .Decr }
+        else if eq_letters(b, "ping") { .Ping }
+        else { classify_cold(b) }
+    } else if n == 6 {
+        if eq_letters(b, "exists") { .Exists }
+        else { classify_cold(b) }
+    } else {
+        classify_cold(b)
+    }
+}
+
+@cold
+priv fn classify_cold(b: [u8]) -> Cmd {
+    let n = b.len()
+    if n == 4 {
+        if eq_letters(b, "echo") { .Echo }
+        else if eq_letters(b, "pttl") { .Pttl }
+        else if eq_letters(b, "mget") { .Mget }
+        else if eq_letters(b, "mset") { .Mset }
+        else if eq_letters(b, "info") { .Info }
+        else { .Unknown }
+    } else if n == 5 {
+        if eq_letters(b, "hello") { .Hello }
+        else { .Unknown }
+    } else if n == 6 {
+        if eq_letters(b, "select") { .Select }
+        else if eq_letters(b, "client") { .Client }
+        else if eq_letters(b, "expire") { .Expire }
+        else if eq_letters(b, "incrby") { .IncrBy }
+        else if eq_letters(b, "decrby") { .DecrBy }
+        else if eq_letters(b, "unlink") { .Unlink }
+        else if eq_letters(b, "dbsize") { .Dbsize }
+        else { .Unknown }
+    } else if n == 7 {
+        if eq_letters(b, "pexpire") { .Pexpire }
+        else if eq_letters(b, "persist") { .Persist }
+        else if eq_letters(b, "flushdb") { .Flushdb }
+        else { .Unknown }
+    } else if n == 12 {
+        if eq_letters(b, "bgrewriteaof") { .Bgrewriteaof }
+        else { .Unknown }
+    } else {
+        .Unknown
+    }
+}
+
+@cold
+priv fn cmd_name(cmd: Cmd) -> str {
+    match cmd {
+        .Ping => "ping",
+        .Echo => "echo",
+        .Select => "select",
+        .Hello => "hello",
+        .Client => "client",
+        .Set => "set",
+        .Get => "get",
+        .Ttl => "ttl",
+        .Pttl => "pttl",
+        .Expire => "expire",
+        .Pexpire => "pexpire",
+        .Persist => "persist",
+        .Mget => "mget",
+        .Mset => "mset",
+        .Del => "del",
+        .Unlink => "unlink",
+        .Exists => "exists",
+        .Incr => "incr",
+        .Decr => "decr",
+        .IncrBy => "incrby",
+        .DecrBy => "decrby",
+        .Dbsize => "dbsize",
+        .Flushdb => "flushdb",
+        .Info => "info",
+        .Bgrewriteaof => "bgrewriteaof",
+        .Unknown => "unknown",
+    }
+}
+
+priv fn valid_token(bytes: [u8]) -> bool {
+    for b in bytes {
+        if b < 33u8 || b > 126u8 { return false }
+    }
+    true
+}
+
+priv fn short_label(bytes: [u8]) -> Option<str> {
+    if bytes.len() > 64 { return .None }
+    try { .Some(std.bytes.to_str(bytes)?) } catch { std.Malformed { .. } => .None }
+}
+
+priv fn wall_expiry(mono_end: i64, wall_offset_ms: i64) -> i64 {
+    if mono_end == NO_EXPIRY { return NO_EXPIRY }
+    try { mono_end.checked_add(wall_offset_ms)? } catch { std.Overflow {} => std.i64.MAX }
+}
+
+@derive(Copy)
+priv struct SyntaxError {}
+
+@cold
+priv fn wrong_arity(mut out: std.bytes.Bytes, name: str) {
+    out.push_str("-ERR wrong number of arguments for '$name' command\r\n")
+}
+
+fn execute(
+    mut store: Store,
+    mut session: Session,
+    mut aof: Aof,
+    bytes: [u8],
+    spans: [Span],
+    now_ms: i64,
+    wall_offset_ms: i64,
+    stats: ServerStats,
+    mut out: std.bytes.Bytes,
+) {
+    let cmd = classify(arg(bytes, spans, 0))
+    try {
+        command(mut store, mut session, mut aof, cmd, bytes, spans, now_ms, wall_offset_ms, stats, mut out)?
+    } catch {
+        SyntaxError {} => out.push_str("-ERR syntax error\r\n"),
+        InvalidExpiry {} => out.push_str("-ERR invalid expire time in '${cmd_name(cmd)}' command\r\n"),
+        InvalidInteger {} => out.push_str("-ERR value is not an integer or out of range\r\n"),
+        std.Overflow {} => out.push_str("-ERR increment or decrement would overflow\r\n"),
+    }
+}
+
+priv fn command(
+    mut store: Store,
+    mut session: Session,
+    mut aof: Aof,
+    cmd: Cmd,
+    bytes: [u8],
+    spans: [Span],
+    now_ms: i64,
+    wall_offset_ms: i64,
+    stats: ServerStats,
+    mut out: std.bytes.Bytes,
+) fails { SyntaxError, InvalidInteger, InvalidExpiry, std.Overflow } {
+    let count = spans.len()
+    match cmd {
+        .Get => {
+            if count != 2 { return wrong_arity(mut out, "get") }
+            if lookup(mut store, arg(bytes, spans, 1), now_ms) is .Some(i) {
+                bulk(mut out, store.entries.values_view()[i].value)
+            } else {
+                out.push_str("$-1\r\n")
+            }
+        },
+        .Set => {
+            if count == 3 {
+                let key = arg(bytes, spans, 1)
+                let value = arg(bytes, spans, 2)
+                set(mut store, key, value, NO_EXPIRY)
+                if aof_enabled(aof) {
+                    aof_put(mut aof, key, value, NO_EXPIRY)
+                }
+                out.push_str("+OK\r\n")
+            } else {
+                set_with_options(mut store, mut aof, bytes, spans, now_ms, wall_offset_ms, mut out)?
+            }
+        },
+        .Incr | .Decr => {
+            if count != 2 { return wrong_arity(mut out, cmd_name(cmd)) }
+            let key = arg(bytes, spans, 1)
+            let delta: i64 = if cmd is .Decr { -1 } else { 1 }
+            let res = add(mut store, key, delta, false, now_ms)?
+            if aof_enabled(aof) {
+                aof_put(mut aof, key, store.entries.values_view()[res.index].value, wall_expiry(res.expires_at_ms, wall_offset_ms))
+            }
+            number(mut out, res.value)
+        },
+        .Ping => {
+            if count == 1 {
+                out.push_str("+PONG\r\n")
+            } else {
+                cold_command(mut store, mut session, mut aof, cmd, bytes, spans, now_ms, wall_offset_ms, stats, mut out)?
+            }
+        },
+        .Ttl => {
+            if count != 2 { return wrong_arity(mut out, "ttl") }
+            number(mut out, ttl(mut store, arg(bytes, spans, 1), now_ms))
+        },
+        .Del | .Exists => {
+            if count == 2 {
+                let key = arg(bytes, spans, 1)
+                let found: i64 = if lookup(mut store, key, now_ms) is .Some(_) {
+                    if cmd is .Del {
+                        let _ = remove_key(mut store, key)
+                        aof_del(mut aof, key)
+                    }
+                    1
+                } else {
+                    0
+                }
+                number(mut out, found)
+            } else {
+                cold_command(mut store, mut session, mut aof, cmd, bytes, spans, now_ms, wall_offset_ms, stats, mut out)?
+            }
+        },
+        _ => cold_command(mut store, mut session, mut aof, cmd, bytes, spans, now_ms, wall_offset_ms, stats, mut out)?,
+    }
+}
+
+@cold
+priv fn set_with_options(
+    mut store: Store,
+    mut aof: Aof,
+    bytes: [u8],
+    spans: [Span],
+    now_ms: i64,
+    wall_offset_ms: i64,
+    mut out: std.bytes.Bytes,
+) fails { SyntaxError, InvalidInteger, InvalidExpiry } {
+    let count = spans.len()
+    if count < 3 { return wrong_arity(mut out, "set") }
+    let nx = false
+    let xx = false
+    let want_get = false
+    let keep_ttl = false
+    let exp_set = false
+    let expires_at_ms = NO_EXPIRY
+    let i: u64 = 3
+    while i < count {
+        let opt = arg(bytes, spans, i)
+        if eq_letters(opt, "nx") {
+            nx = true
+            i += 1
+        } else if eq_letters(opt, "xx") {
+            xx = true
+            i += 1
+        } else if eq_letters(opt, "get") {
+            want_get = true
+            i += 1
+        } else if eq_letters(opt, "keepttl") {
+            if exp_set { fail SyntaxError {} }
+            keep_ttl = true
+            exp_set = true
+            i += 1
+        } else if eq_letters(opt, "ex") || eq_letters(opt, "px") {
+            if exp_set || i + 1 >= count { fail SyntaxError {} }
+            let unit_ms: i64 = if eq_letters(opt, "ex") { 1000 } else { 1 }
+            let duration = integer(arg(bytes, spans, i + 1))?
+            if duration <= 0 { fail InvalidExpiry {} }
+            expires_at_ms = deadline_checked(now_ms, duration, unit_ms, wall_offset_ms, aof_enabled(aof))?
+            exp_set = true
+            i += 2
+        } else {
+            fail SyntaxError {}
+        }
+    }
+    if nx && xx { fail SyntaxError {} }
+    let key = arg(bytes, spans, 1)
+    let value = arg(bytes, spans, 2)
+    if !(nx || xx || want_get || keep_ttl) {
+        set(mut store, key, value, expires_at_ms)
+        if aof_enabled(aof) {
+            aof_put(mut aof, key, value, wall_expiry(expires_at_ms, wall_offset_ms))
+        }
+        out.push_str("+OK\r\n")
+        return
+    }
+    let existing = lookup(mut store, key, now_ms)
+    if want_get {
+        if existing is .Some(idx) {
+            bulk(mut out, store.entries.values_view()[idx].value)
+        } else {
+            out.push_str("$-1\r\n")
+        }
+    }
+    let skip = (nx && existing is .Some(_)) || (xx && existing is .None)
+    if skip {
+        if !want_get { out.push_str("$-1\r\n") }
+        return
+    }
+    let final_exp = if keep_ttl {
+        if existing is .Some(idx) { store.entries.values_view()[idx].expires_at_ms } else { NO_EXPIRY }
+    } else {
+        expires_at_ms
+    }
+    if existing is .Some(idx) {
+        update_entry(mut store, idx, value, final_exp)
+    } else {
+        set(mut store, key, value, final_exp)
+    }
+    if aof_enabled(aof) {
+        aof_put(mut aof, key, value, wall_expiry(final_exp, wall_offset_ms))
+    }
+    if !want_get { out.push_str("+OK\r\n") }
+}
+
+priv fn u64_digits(n: u64) -> u64 {
+    let v = n
+    let digits: u64 = 1
+    while v >= 10 {
+        v /= 10
+        digits += 1
+    }
+    digits
+}
+
+@cold
+priv fn cold_command(
+    mut store: Store,
+    mut session: Session,
+    mut aof: Aof,
+    cmd: Cmd,
+    bytes: [u8],
+    spans: [Span],
+    now_ms: i64,
+    wall_offset_ms: i64,
+    stats: ServerStats,
+    mut out: std.bytes.Bytes,
+) fails { InvalidInteger, InvalidExpiry, std.Overflow } {
+    let count = spans.len()
+    match cmd {
+        .Ping => {
+            if count == 2 {
+                bulk(mut out, arg(bytes, spans, 1))
+            } else {
+                wrong_arity(mut out, cmd_name(cmd))
+            }
+        },
+        .Echo => {
+            if count != 2 { return wrong_arity(mut out, cmd_name(cmd)) }
+            bulk(mut out, arg(bytes, spans, 1))
+        },
+        .Select => {
+            if count != 2 { return wrong_arity(mut out, cmd_name(cmd)) }
+            let db = integer(arg(bytes, spans, 1))?
+            if db != 0 {
+                out.push_str("-ERR DB index is out of range\r\n")
+            } else {
+                out.push_str("+OK\r\n")
+            }
+        },
+        .Hello => hello(mut session, bytes, spans, mut out),
+        .Client => client(mut session, bytes, spans, mut out),
+        .Pttl => {
+            if count != 2 { return wrong_arity(mut out, cmd_name(cmd)) }
+            number(mut out, pttl(mut store, arg(bytes, spans, 1), now_ms))
+        },
+        .Expire | .Pexpire => {
+            if count != 3 { return wrong_arity(mut out, cmd_name(cmd)) }
+            let key = arg(bytes, spans, 1)
+            let unit_ms: i64 = if cmd is .Expire { 1000 } else { 1 }
+            match expire(mut store, key, integer(arg(bytes, spans, 2))?, unit_ms, now_ms, wall_offset_ms, aof_enabled(aof))? {
+                .Missing => number(mut out, 0),
+                .Deleted => {
+                    aof_del(mut aof, key)
+                    number(mut out, 1)
+                },
+                .Updated(end) => {
+                    aof_expire(mut aof, key, wall_expiry(end, wall_offset_ms))
+                    number(mut out, 1)
+                },
+            }
+        },
+        .Persist => {
+            if count != 2 { return wrong_arity(mut out, cmd_name(cmd)) }
+            let key = arg(bytes, spans, 1)
+            if persist(mut store, key, now_ms) {
+                aof_persist(mut aof, key)
+                number(mut out, 1)
+            } else {
+                number(mut out, 0)
+            }
+        },
+        .Mget => {
+            if count < 2 { return wrong_arity(mut out, cmd_name(cmd)) }
+            let n = count - 1
+            let total: u64 = 1 + u64_digits(n) + 2
+            for i in 1..count {
+                if lookup(mut store, arg(bytes, spans, i), now_ms) is .Some(idx) {
+                    let vlen = store.entries.values_view()[idx].value.len()
+                    total += 1 + u64_digits(vlen) + 2 + vlen + 2
+                } else {
+                    total += 5
+                }
+            }
+            if total > MAX_REPLY {
+                out.push_str("-ERR reply exceeds limit\r\n")
+                return
+            }
+            out.push_str("*$n\r\n")
+            for i in 1..count {
+                if lookup(mut store, arg(bytes, spans, i), now_ms) is .Some(idx) {
+                    bulk(mut out, store.entries.values_view()[idx].value)
+                } else {
+                    out.push_str("$-1\r\n")
+                }
+            }
+        },
+        .Mset => {
+            if count < 3 || count % 2 == 0 { return wrong_arity(mut out, cmd_name(cmd)) }
+            let i: u64 = 1
+            while i < count {
+                let key = arg(bytes, spans, i)
+                let value = arg(bytes, spans, i + 1)
+                set(mut store, key, value, NO_EXPIRY)
+                i += 2
+            }
+            aof_mset(mut aof, bytes, spans)
+            out.push_str("+OK\r\n")
+        },
+        .Del | .Unlink | .Exists => {
+            if count < 2 { return wrong_arity(mut out, cmd_name(cmd)) }
+            let found: i64 = 0
+            let mdel_start: u64 = 0
+            let mdel_active = false
+            let record_del = !(cmd is .Exists) && aof_enabled(aof)
+            for i in 1..count {
+                let key = arg(bytes, spans, i)
+                if lookup(mut store, key, now_ms) is .Some(_) {
+                    found += 1
+                    if !(cmd is .Exists) {
+                        let _ = remove_key(mut store, key)
+                        if record_del {
+                            if !mdel_active {
+                                mdel_start = aof_mdel_begin(mut aof)
+                                mdel_active = true
+                            }
+                            aof_mdel_key(mut aof, key)
+                        }
+                    }
+                }
+            }
+            if mdel_active {
+                aof_mdel_finish(mut aof, mdel_start, found.to_u64())
+            }
+            number(mut out, found)
+        },
+        .IncrBy | .DecrBy => {
+            if count != 3 { return wrong_arity(mut out, cmd_name(cmd)) }
+            let delta = integer(arg(bytes, spans, 2))?
+            let key = arg(bytes, spans, 1)
+            let res = add(mut store, key, delta, cmd is .DecrBy, now_ms)?
+            if aof_enabled(aof) {
+                aof_put(mut aof, key, store.entries.values_view()[res.index].value, wall_expiry(res.expires_at_ms, wall_offset_ms))
+            }
+            number(mut out, res.value)
+        },
+        .Dbsize => {
+            if count != 1 { return wrong_arity(mut out, cmd_name(cmd)) }
+            number(mut out, store.entries.len().to_i64())
+        },
+        .Flushdb => {
+            if count != 1 { return wrong_arity(mut out, cmd_name(cmd)) }
+            clear(mut store)
+            aof_clear(mut aof)
+            out.push_str("+OK\r\n")
+        },
+        .Bgrewriteaof => {
+            if count != 1 { return wrong_arity(mut out, cmd_name(cmd)) }
+            if !aof_enabled(aof) {
+                out.push_str("-ERR AOF is not enabled\r\n")
+            } else {
+                aof.compact_requested = true
+                out.push_str("+OK\r\n")
+            }
+        },
+        .Info => {
+            if count != 1 && count != 2 { return wrong_arity(mut out, cmd_name(cmd)) }
+            let info = std.bytes.Bytes.new()
+            let aof_flag: u64 = if aof_enabled(aof) { 1 } else { 0 }
+            info.push_str("# Server\r\nredis_version:0.4.0\r\nmarrow_version:0.4.0\r\nuptime_in_seconds:${stats.uptime_s}\r\n\r\n# Clients\r\nconnected_clients:${stats.clients}\r\n\r\n# Keyspace\r\ndb0:keys=${store.entries.len()}\r\n\r\n# Persistence\r\naof_enabled:${aof_flag}\r\naof_current_size:${aof.file_bytes}\r\n")
+            bulk(mut out, info)
+        },
+        _ => out.push_str("-ERR unknown command\r\n"),
+    }
+}
+
+@cold
+priv fn hello(mut session: Session, bytes: [u8], spans: [Span], mut out: std.bytes.Bytes) {
+    if spans.len() >= 2 {
+        let proto = try { integer(arg(bytes, spans, 1))? } catch {
+            InvalidInteger {} => {
+                out.push_str("-ERR Protocol version is not an integer or out of range\r\n")
+                return
+            },
+        }
+        if proto != 2 {
+            out.push_str("-NOPROTO unsupported protocol version\r\n")
+            return
+        }
+    }
+    let pending_name: Option<u64> = .None
+    let i: u64 = 2
+    while i < spans.len() {
+        let opt = arg(bytes, spans, i)
+        if eq_letters(opt, "setname") {
+            if i + 1 >= spans.len() {
+                out.push_str("-ERR Syntax error in HELLO option 'SETNAME'\r\n")
+                return
+            }
+            if !valid_token(arg(bytes, spans, i + 1)) {
+                out.push_str("-ERR Client names cannot contain spaces, newlines or special characters.\r\n")
+                return
+            }
+            pending_name = .Some(i + 1)
+            i += 2
+        } else if eq_letters(opt, "auth") {
+            out.push_str("-ERR AUTH not supported\r\n")
+            return
+        } else {
+            if short_label(opt) is .Some(label) {
+                out.push_str("-ERR Syntax error in HELLO option '$label'\r\n")
+            } else {
+                out.push_str("-ERR syntax error\r\n")
+            }
+            return
+        }
+    }
+    if pending_name is .Some(idx) {
+        session.name = arg(bytes, spans, idx).to_vec()
+    }
+    out.push_str("*14\r\n$6\r\nserver\r\n$6\r\nmarrow\r\n$7\r\nversion\r\n$5\r\n0.4.0\r\n$5\r\nproto\r\n:2\r\n$2\r\nid\r\n")
+    number(mut out, session.id.to_i64())
+    out.push_str("$4\r\nmode\r\n$10\r\nstandalone\r\n$4\r\nrole\r\n$6\r\nmaster\r\n$7\r\nmodules\r\n*0\r\n")
+}
+
+@cold
+priv fn client(mut session: Session, bytes: [u8], spans: [Span], mut out: std.bytes.Bytes) {
+    if spans.len() < 2 { return wrong_arity(mut out, "client") }
+    let sub = arg(bytes, spans, 1)
+    if eq_letters(sub, "setname") {
+        if spans.len() != 3 { return wrong_arity(mut out, "client|setname") }
+        let name = arg(bytes, spans, 2)
+        if !valid_token(name) {
+            out.push_str("-ERR Client names cannot contain spaces, newlines or special characters.\r\n")
+            return
+        }
+        session.name = name.to_vec()
+        out.push_str("+OK\r\n")
+    } else if eq_letters(sub, "getname") {
+        if spans.len() != 2 { return wrong_arity(mut out, "client|getname") }
+        if session.name.is_empty() {
+            out.push_str("$-1\r\n")
+        } else {
+            bulk(mut out, session.name)
+        }
+    } else if eq_letters(sub, "id") {
+        if spans.len() != 2 { return wrong_arity(mut out, "client|id") }
+        number(mut out, session.id.to_i64())
+    } else if eq_letters(sub, "setinfo") {
+        if spans.len() != 4 { return wrong_arity(mut out, "client|setinfo") }
+        let opt = arg(bytes, spans, 2)
+        let val = arg(bytes, spans, 3)
+        if eq_ascii_ci(opt, "lib-name") || eq_ascii_ci(opt, "lib-ver") {
+            if !valid_token(val) {
+                let attr = if eq_ascii_ci(opt, "lib-name") { "LIB-NAME" } else { "LIB-VER" }
+                out.push_str("-ERR $attr cannot contain spaces, newlines or special characters.\r\n")
+            } else {
+                out.push_str("+OK\r\n")
+            }
+        } else if short_label(opt) is .Some(attr) {
+            out.push_str("-ERR Unrecognized option '$attr'\r\n")
+        } else {
+            out.push_str("-ERR Unrecognized option\r\n")
+        }
+    } else if short_label(sub) is .Some(raw_sub) {
+        out.push_str("-ERR unknown subcommand '$raw_sub'. Try CLIENT HELP.\r\n")
+    } else {
+        out.push_str("-ERR unknown subcommand. Try CLIENT HELP.\r\n")
+    }
+}
