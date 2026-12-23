@@ -3,7 +3,7 @@ namespace marrow
 const BULK_LIMIT: u64 = 65536
 const ARG_LIMIT: u64 = 64
 // Fits a 64 KiB GET or single-key MGET reply including array header, bulk header, and CRLFs.
-const MAX_REPLY: u64 = BULK_LIMIT + 16
+const MAX_REPLY: u64 = BULK_LIMIT + 64
 
 @derive(Copy)
 struct Incomplete {}

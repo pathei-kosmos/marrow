@@ -450,6 +450,7 @@ fn serve_uring(
     let rearm_queue: Vec<u64> = Vec.with_capacity(64)
     let spans: Vec<Span> = Vec.with_capacity(ARG_LIMIT)
     let started_at_ms = now_ms()
+    let wall_offset_ms = (std.sys.Clock.wall().ns - std.sys.Clock.now().to_i64()) / 1000000
     let next_tick_ms = started_at_ms + RECLAIM_MS
     let retry_at_ms: i64 = 0
     let next_id: u64 = 1
@@ -480,7 +481,6 @@ fn serve_uring(
         }
 
         let now = now_ms()
-        let wall_offset_ms = if aof_enabled(aof) { wall_ms() - now } else { 0 }
         let elapsed_s = (now - started_at_ms) / 1000
         let stats = ServerStats { clients: active_clients, uptime_s: if elapsed_s < 0 { 0 } else { elapsed_s } }
 

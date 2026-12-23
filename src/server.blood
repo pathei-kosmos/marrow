@@ -34,6 +34,7 @@ priv struct Server {
     retry_at_ms: i64 = 0,
     max_clients: u64 = DEFAULT_MAX_CLIENTS,
     started_at_ms: i64 = 0,
+    wall_offset_ms: i64 = 0,
     has_signal_fd: bool = false,
 }
 
@@ -208,7 +209,8 @@ priv fn serve_poll(
         std.sys.Poll.register(mut poll, sig_fd.raw_fd(), std.sys.Token { raw: SIGNAL_TOKEN }, std.sys.Interest.of(.Readable))?
         has_signal_fd = true
     }
-    let server = Server { store, max_clients, started_at_ms: now_ms(), has_signal_fd }
+    let wall_offset_ms = (std.sys.Clock.wall().ns - std.sys.Clock.now().to_i64()) / 1000000
+    let server = Server { store, max_clients, started_at_ms: now_ms(), wall_offset_ms, has_signal_fd }
     defer close_clients(server.clients)
     let ready = Vec.with_capacity(std.sys.POLL_BATCH)
     while poll_once(mut server, mut aof, listener, mut poll, mut ready, signals)? {}
@@ -272,7 +274,7 @@ priv fn poll_once(
     let _ = std.sys.Poll.wait(mut poll, mut ready, .Some(RETRY_MS.to_u64() * 1000000))?
     if !server.has_signal_fd && std.sys.Signals.try_recv(signals)? is .Some(_) { return false }
     let now = now_ms()
-    let wall_offset_ms = if aof_enabled(aof) { wall_ms() - now } else { 0 }
+    let wall_offset_ms = server.wall_offset_ms
     let elapsed_s = (now - server.started_at_ms) / 1000
     let stats = ServerStats { clients: server.clients.len(), uptime_s: if elapsed_s < 0 { 0 } else { elapsed_s } }
     if now >= server.reclaim_at_ms || aof.dirty || aof.compact_requested || (server.retry_at_ms != 0 && now >= server.retry_at_ms) {
@@ -438,7 +440,7 @@ test "a pipelined binary SET survives every split and buffer reuse" {
             input.push_str(wire[0..split])
             assert reply(mut store, mut session, mut aof, mut spans, mut input, 0, 0, ServerStats {}, mut output) is .Read
             assert output.to_str()? == "+PONG\r\n"
-            assert store.entries.is_empty()
+            assert store_len(store) == 0
             input.push_str(wire[split..wire.len()])
             assert reply(mut store, mut session, mut aof, mut spans, mut input, 0, 0, ServerStats {}, mut output) is .Read
             input.push_str("*2\r\n$3\r\nGET\r\n$2\r\nk\0\r\n")
@@ -474,7 +476,7 @@ test "large replies stop at the byte budget before the command limit" {
         defer aof_close(move aof)
         let spans: Vec<Span> = Vec.with_capacity(ARG_LIMIT)
         let key: Vec<u8> = []
-        store.entries.insert(move key, Entry { value: Vec.filled(BULK_LIMIT, 0u8), expires_at_ms: NO_EXPIRY })
+        set(mut store, key, Vec.filled(BULK_LIMIT, 0u8), NO_EXPIRY, 0)
         let input = std.bytes.Bytes.new()
         let output = std.bytes.Bytes.new()
         for _ in 0..3 { input.push_str("*2\r\n$3\r\nGET\r\n$0\r\n\r\n") }

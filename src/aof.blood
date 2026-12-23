@@ -7,6 +7,7 @@ priv const TAG_PERSIST: u8 = 4u8
 priv const TAG_CLEAR: u8 = 5u8
 priv const TAG_MSET: u8 = 6u8
 priv const TAG_MDEL: u8 = 7u8
+priv const TAG_PUT_INT: u8 = 8u8
 priv const LEN_MASK: u32 = 0x003fffffu32
 priv const LEN_TAG_SHIFT: u32 = 22u32
 priv const MAX_RECORD_LEN: u64 = 5 + (ARG_LIMIT - 1) * (4 + BULK_LIMIT)
@@ -140,9 +141,32 @@ priv fn encode_put(mut buf: std.bytes.Bytes, key: [u8], value: [u8], abs_expires
     finish_record(mut buf, start)
 }
 
+priv fn encode_put_i64(mut buf: std.bytes.Bytes, key: [u8], value: i64, abs_expires_at_ms: i64) {
+    let start = buf.len()
+    buf.reserve(30 + key.len())
+    buf.push_u64_le(0u64)
+    buf.push_byte(TAG_PUT_INT)
+    buf.push_u32_le(key.len().to_u32())
+    if abs_expires_at_ms != NO_EXPIRY {
+        buf.push_byte(1u8)
+        buf.push_u64_le(abs_expires_at_ms.to_u64())
+    } else {
+        buf.push_byte(0u8)
+        buf.push_u64_le(0u64)
+    }
+    buf.push_u64_le(value.to_u64())
+    buf.push_bytes(key)
+    finish_record(mut buf, start)
+}
+
 fn aof_put(mut aof: Aof, key: [u8], value: [u8], abs_expires_at_ms: i64) {
     if !aof_enabled(aof) { return }
     encode_put(mut aof.pending, key, value, abs_expires_at_ms)
+}
+
+fn aof_put_i64(mut aof: Aof, key: [u8], value: i64, abs_expires_at_ms: i64) {
+    if !aof_enabled(aof) { return }
+    encode_put_i64(mut aof.pending, key, value, abs_expires_at_ms)
 }
 
 fn aof_del(mut aof: Aof, key: [u8]) {
@@ -240,7 +264,18 @@ priv fn abs_from_mono(mono_now_ms: i64, wall_now_ms: i64, mono_deadline_ms: i64)
 }
 
 fn replay_aof(bytes: [u8], mut store: Store, mono_now_ms: i64, wall_now_ms: i64) -> u64 fails { CorruptLog } {
-    if bytes.len() < 8 { return 0 }
+    if bytes.len() == 0 { return 0 }
+    if bytes.len() < 8 {
+        let hdr: [u8; 8] = ['M', 'R', 'W', 'A', 'O', 'F', 0u8, 1u8]
+        let all_zero = true
+        let is_prefix = true
+        for i in 0..bytes.len() {
+            if bytes[i] != 0u8 { all_zero = false }
+            if bytes[i] != hdr[i] { is_prefix = false }
+        }
+        if all_zero || is_prefix { return 0 }
+        fail CorruptLog { reason: "invalid AOF header" }
+    }
     if !has_header(bytes) { fail CorruptLog { reason: "invalid AOF header" } }
     let offset: u64 = 8
     // Keep entries alive during replay so a later PERSIST or extended EXPIRE can restore them.
@@ -283,9 +318,9 @@ fn replay_aof(bytes: [u8], mut store: Store, mono_now_ms: i64, wall_now_ms: i64)
             let value = body[18 + key_len..rec_len]
             if has_exp == 1u8 {
                 let deadline = mono_from_abs(mono_now_ms, wall_now_ms, abs_ms) ?? expired_at
-                set(mut store, key, value, deadline)
+                set(mut store, key, value, deadline, mono_now_ms)
             } else {
-                set(mut store, key, value, NO_EXPIRY)
+                set(mut store, key, value, NO_EXPIRY, mono_now_ms)
             }
         } else if tag == TAG_DEL {
             if rec_len < 5 { fail CorruptLog { reason: "malformed AOF record" } }
@@ -340,7 +375,7 @@ fn replay_aof(bytes: [u8], mut store: Store, mono_now_ms: i64, wall_now_ms: i64)
                 pos += klen
                 let value = body[pos..pos + vlen]
                 pos += vlen
-                set(mut store, key, value, NO_EXPIRY)
+                set(mut store, key, value, NO_EXPIRY, mono_now_ms)
             }
         } else if tag == TAG_MDEL {
             if rec_len < 5 { fail CorruptLog { reason: "malformed AOF record" } }
@@ -361,6 +396,22 @@ fn replay_aof(bytes: [u8], mut store: Store, mono_now_ms: i64, wall_now_ms: i64)
                 let key = body[pos..pos + klen]
                 pos += klen
                 let _ = remove_key(mut store, key)
+            }
+        } else if tag == TAG_PUT_INT {
+            if rec_len < 22 { fail CorruptLog { reason: "malformed AOF record" } }
+            let key_len = std.bytes.load_u32_le(body, 1).to_u64()
+            let has_exp = body[5]
+            let abs_ms = std.bytes.load_u64_le(body, 6).to_i64()
+            let val = std.bytes.load_u64_le(body, 14).to_i64()
+            if (has_exp != 0u8 && has_exp != 1u8) || rec_len != 22 + key_len {
+                fail CorruptLog { reason: "malformed AOF record" }
+            }
+            let key = body[22..22 + key_len]
+            if has_exp == 1u8 {
+                let deadline = mono_from_abs(mono_now_ms, wall_now_ms, abs_ms) ?? expired_at
+                set_int(mut store, key, val, deadline, mono_now_ms)
+            } else {
+                set_int(mut store, key, val, NO_EXPIRY, mono_now_ms)
             }
         } else {
             fail CorruptLog { reason: "malformed AOF record" }
@@ -482,11 +533,15 @@ priv fn write_compacted_aof(
     let written: u64 = 0
     let buf = std.bytes.Bytes.with_capacity(65536)
     push_header(mut buf)
-    for i in 0..store.entries.len() {
-        let entry = store.entries.values_view()[i]
+    for i in 0..store_len(store) {
+        let entry = store.entries[i]
         if expired(entry, mono_now_ms) { continue }
         let abs_exp = abs_from_mono(mono_now_ms, wall_now_ms, entry.expires_at_ms)
-        encode_put(mut buf, store.entries.keys_view()[i], entry.value, abs_exp)
+        if entry_is_int(store, i) {
+            encode_put_i64(mut buf, entry_key(store, i), entry_int(store, i), abs_exp)
+        } else {
+            encode_put(mut buf, entry_key(store, i), entry_bytes_val(store, i), abs_exp)
+        }
         if buf.len() >= 65536 {
             std.sys.Fs.write_all(tmp_fd, buf)?
             written += buf.len()
@@ -610,7 +665,7 @@ test "AOF preserves binary data, updates, and absolute expiry across restarts" {
         let bin_key: Vec<u8> = [0u8, 'k', 255u8]
         let bin_val: Vec<u8> = ['v', 0u8, '\r', '\n']
         if lookup(mut reopened, bin_key, 500) is .Some(i) {
-            assert reopened.entries.values_view()[i].value == bin_val
+            assert std.bytes.eq(entry_bytes_val(reopened, i), bin_val)
         } else {
             assert false
         }
@@ -680,6 +735,20 @@ test "AOF rejects mid-file corruption and bad headers" {
         } catch { CorruptLog { .. } => true }
         assert rejected_header
 
+        let bad_short = std.bytes.Bytes.new()
+        bad_short.push_str("hello")
+        let s_short = Store {}
+        let rejected_short = try {
+            let _ = replay_aof(bad_short, mut s_short, 0, 1000)?
+            false
+        } catch { CorruptLog { .. } => true }
+        assert rejected_short
+
+        let hdr_prefix = std.bytes.Bytes.new()
+        hdr_prefix.push_str("MRW")
+        let s_pfx = Store {}
+        assert replay_aof(hdr_prefix, mut s_pfx, 0, 1000)? == 0
+
         let s2 = Store {}
         {
             let aof = aof_open("mid.aof", .Always, 0, mut s2, 0, 1000)?
@@ -730,7 +799,7 @@ test "AOF holds an exclusive lock across open and compaction" {
         {
             let aof1 = aof_open("lock.aof", .Always, 0, mut store, 0, 1000)?
             defer aof_close(move aof1)
-            set(mut store, "k1", "v1", NO_EXPIRY)
+            set(mut store, "k1", "v1", NO_EXPIRY, 0)
             aof_put(mut aof1, "k1", "v1", NO_EXPIRY)
             aof_flush(mut aof1, 0)?
 
@@ -781,17 +850,17 @@ test "AOF recovers from zero-padded tails and rejects corrupted length headers" 
         {
             let aof = aof_open("tail.aof", .Always, 0, mut store, 0, 1000)?
             defer aof_close(move aof)
-            set(mut store, "keep", "1", 2000)
+            set(mut store, "keep", "1", 2000, 0)
             aof_put(mut aof, "keep", "1", 3000)
             aof_persist(mut aof, "keep")
             set_expiry_at(mut store, "keep", NO_EXPIRY)
             aof_put(mut aof, "gone", "x", NO_EXPIRY)
             aof_clear(mut aof)
             clear(mut store)
-            set(mut store, "live", "final", NO_EXPIRY)
+            set(mut store, "live", "final", NO_EXPIRY, 0)
             aof_put(mut aof, "live", "old", NO_EXPIRY)
             aof_put(mut aof, "live", "final", NO_EXPIRY)
-            set(mut store, "exp", "soon", 50)
+            set(mut store, "exp", "soon", 50, 0)
             aof_put(mut aof, "exp", "soon", 1050)
             aof_flush(mut aof, 0)?
             base_len = aof.file_bytes
@@ -931,7 +1000,7 @@ test "AOF replay preserves keys persisted or extended past their original deadli
         let reopened = Store {}
         let aof2 = aof_open("persist_replay.aof", .Always, 0, mut reopened, 600, 2000)?
         defer aof_close(move aof2)
-        assert reopened.entries.len() == 2
+        assert store_len(reopened) == 2
         assert pttl(mut reopened, "persisted", 600) == -1
         assert pttl(mut reopened, "extended", 600) == 1000
         assert lookup(mut reopened, "expired", 600) is .None
@@ -945,7 +1014,7 @@ test "AOF auto-compaction waits for 2x growth above the compacted base size" {
         let aof = aof_open("auto_compact.aof", .Always, 1024, mut store, 0, 1000)?
         defer aof_close(move aof)
 
-        set(mut store, "big", big, NO_EXPIRY)
+        set(mut store, "big", big, NO_EXPIRY, 0)
         aof_put(mut aof, "big", big, NO_EXPIRY)
         aof_flush(mut aof, 0)?
         assert aof.base_bytes == 8
@@ -955,7 +1024,7 @@ test "AOF auto-compaction waits for 2x growth above the compacted base size" {
         assert compacted_base > 4096
 
         // Small growth stays below 2x base_bytes and must not re-compact.
-        set(mut store, "small", "1", NO_EXPIRY)
+        set(mut store, "small", "1", NO_EXPIRY, 2)
         aof_put(mut aof, "small", "1", NO_EXPIRY)
         aof_flush(mut aof, 2)?
         let after_small = aof.file_bytes
@@ -966,12 +1035,105 @@ test "AOF auto-compaction waits for 2x growth above the compacted base size" {
         assert aof.base_bytes == compacted_base
 
         // Overwriting with the large value pushes file_bytes past 2x base_bytes and compacts.
-        set(mut store, "big", big, NO_EXPIRY)
+        set(mut store, "big", big, NO_EXPIRY, 4)
         aof_put(mut aof, "big", big, NO_EXPIRY)
         aof_flush(mut aof, 4)?
         assert aof.file_bytes >= compacted_base * 2
         aof_maybe_compact(mut aof, mut store, 5, 1005)?
         assert aof.file_bytes < after_small + 4096
         assert aof.base_bytes == aof.file_bytes
+    }
+}
+
+priv layer AofCrashTarget: std.sim.CutSweepTarget needs { std.sys.Fs } {
+    fn setup() fails { std.sys.IoError } {
+        let s = Store {}
+        let aof = try { aof_open("crash.aof", .Always, 0, mut s, 0, 1000)? } catch {
+            CorruptLog { reason } => fail std.sys.IoError { kind: .Invalid, path: reason },
+            err => fail err,
+        }
+        defer aof_close(move aof)
+        set(mut s, "k1", "v1", NO_EXPIRY, 0)
+        aof_put(mut aof, "k1", "v1", NO_EXPIRY)
+        try { aof_flush(mut aof, 0)? } catch {
+            AofError { message } => fail std.sys.IoError { kind: .Other(std.sim.CUT_ERRNO), path: message },
+        }
+    }
+
+    fn run() fails { std.sys.IoError } {
+        let s = Store {}
+        let aof = try { aof_open("crash.aof", .Always, 0, mut s, 1, 1001)? } catch {
+            CorruptLog { reason } => fail std.sys.IoError { kind: .Invalid, path: reason },
+            err => fail err,
+        }
+        defer aof_close(move aof)
+        set(mut s, "k2", "v2", NO_EXPIRY, 1)
+        aof_put(mut aof, "k2", "v2", NO_EXPIRY)
+        try {
+            aof_flush(mut aof, 1)?
+            aof_compact(mut aof, mut s, 2, 1002)?
+        } catch {
+            AofError { message } => fail std.sys.IoError { kind: .Other(std.sim.CUT_ERRNO), path: message },
+        }
+        set(mut s, "k3", "v3", NO_EXPIRY, 3)
+        aof_put(mut aof, "k3", "v3", NO_EXPIRY)
+        try { aof_flush(mut aof, 3)? } catch {
+            AofError { message } => fail std.sys.IoError { kind: .Other(std.sim.CUT_ERRNO), path: message },
+        }
+    }
+
+    fn verify() -> bool fails { std.sys.IoError } {
+        let s = Store {}
+        let ok = try {
+            let aof = aof_open("crash.aof", .Always, 0, mut s, 4, 1004)?
+            aof_close(move aof)
+            true
+        } catch {
+            CorruptLog { .. } => false,
+            std.sys.IoError { .. } => false,
+        }
+        if !ok { return false }
+        let k1_ok = if lookup(mut s, "k1", 4) is .Some(i) { std.bytes.eq(entry_bytes_val(s, i), "v1") } else { false }
+        let k2_state = lookup(mut s, "k2", 4)
+        let k2_ok = if k2_state is .Some(i) { std.bytes.eq(entry_bytes_val(s, i), "v2") } else { true }
+        let k3_state = lookup(mut s, "k3", 4)
+        let k3_ok = if k3_state is .Some(i) { std.bytes.eq(entry_bytes_val(s, i), "v3") && k2_state is .Some(_) } else { true }
+        k1_ok && k2_ok && k3_ok
+    }
+}
+
+test "AOF survives simulated power loss at every write, sync, and compaction edge" {
+    provide { std.sim.SimDisk(), std.sys.SimFs, AofCrashTarget } {
+        let sweep = std.sim.sim_fs_cut_sweep()?
+        assert sweep.passed()
+        assert sweep.baseline()
+        assert sweep.edges() > 0
+        assert sweep.checks() > 0
+
+        for seed in 0..std.sim.CUT_CRASH_SEEDS {
+            let _ = std.sim.Disk.run(.Reset)?
+            let s0 = Store {}
+            {
+                let aof = aof_open("crash.aof", .Always, 0, mut s0, 0, 1000)?
+                defer aof_close(move aof)
+                set(mut s0, "k1", "v1", NO_EXPIRY, 0)
+                aof_put(mut aof, "k1", "v1", NO_EXPIRY)
+                aof_flush(mut aof, 0)?
+                set(mut s0, "k2", "v2", NO_EXPIRY, 1)
+                aof_put(mut aof, "k2", "v2", NO_EXPIRY)
+                aof_flush(mut aof, 1)?
+                aof_compact(mut aof, mut s0, 2, 1002)?
+                set(mut s0, "k3", "v3", NO_EXPIRY, 3)
+                aof_put(mut aof, "k3", "v3", NO_EXPIRY)
+                aof_flush(mut aof, 3)?
+            }
+            std.sim.Disk.crash(seed)
+            let rec = Store {}
+            let aof_r = aof_open("crash.aof", .Always, 0, mut rec, 4, 1004)?
+            aof_close(move aof_r)
+            assert lookup(mut rec, "k1", 4) is .Some(_)
+            assert lookup(mut rec, "k2", 4) is .Some(_)
+            assert lookup(mut rec, "k3", 4) is .Some(_)
+        }
     }
 }

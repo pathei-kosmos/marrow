@@ -33,7 +33,7 @@ test "handshake and connection commands match RESP2 rules" {
     assert run_session(mut store, mut session, 0, ["SELECT", "1"]) == "-ERR DB index is out of range\r\n"
     assert run_session(mut store, mut session, 0, ["SELECT", "-1"]) == "-ERR DB index is out of range\r\n"
     assert run_session(mut store, mut session, 0, ["SELECT", "abc"]) == "-ERR value is not an integer or out of range\r\n"
-    let expected_hello = "*14\r\n$6\r\nserver\r\n$6\r\nmarrow\r\n$7\r\nversion\r\n$5\r\n0.4.0\r\n$5\r\nproto\r\n:2\r\n$2\r\nid\r\n:7\r\n$4\r\nmode\r\n$10\r\nstandalone\r\n$4\r\nrole\r\n$6\r\nmaster\r\n$7\r\nmodules\r\n*0\r\n"
+    let expected_hello = "*14\r\n$6\r\nserver\r\n$6\r\nmarrow\r\n$7\r\nversion\r\n$5\r\n0.5.0\r\n$5\r\nproto\r\n:2\r\n$2\r\nid\r\n:7\r\n$4\r\nmode\r\n$10\r\nstandalone\r\n$4\r\nrole\r\n$6\r\nmaster\r\n$7\r\nmodules\r\n*0\r\n"
     assert run_session(mut store, mut session, 0, ["HELLO"]) == expected_hello
     assert run_session(mut store, mut session, 0, ["HELLO", "2"]) == expected_hello
     assert run_session(mut store, mut session, 0, ["HELLO", "2", "SETNAME", "app"]) == expected_hello
@@ -88,7 +88,7 @@ test "counters reject noncanonical integers and preserve the signed minimum" {
         let reply = run_command(mut store, 0, ["INCRBY", "n", delta])
         assert reply == "-ERR value is not an integer or out of range\r\n"
     }
-    assert store.entries.is_empty()
+    assert store_len(store) == 0
     assert run_command(mut store, 0, ["INCRBY", "n", "-9223372036854775808"]) == ":-9223372036854775808\r\n"
     assert run_command(mut store, 0, ["DECR", "n"]) == "-ERR increment or decrement would overflow\r\n"
     assert run_command(mut store, 0, ["GET", "n"]) == "$20\r\n-9223372036854775808\r\n"
@@ -144,7 +144,9 @@ test "SET options, millisecond expiry, batch, and admin commands match RESP2 rul
     assert run_command(mut store, 0, ["DBSIZE"]) == ":1\r\n"
     assert run_command(mut store, 0, ["BGREWRITEAOF"]) == "-ERR AOF is not enabled\r\n"
     let info = run_command(mut store, 0, ["INFO"])
-    assert info.contains("marrow_version:0.4.0\r\n")
+    assert info.contains("marrow_version:0.5.0\r\n")
+    assert info.contains("used_memory:")
+    assert info.contains("maxmemory_policy:noeviction\r\n")
     assert info.contains("db0:keys=1\r\n")
     assert info.contains("aof_enabled:0\r\n")
     assert run_command(mut store, 0, ["FLUSHDB"]) == "+OK\r\n"
@@ -330,7 +332,7 @@ priv fn aof_agrees(history: Vec<u64>) -> bool {
                 let rest_get = run_command(mut restarted, now, ["GET", "a"])
                 let live_pttl = run_command(mut live, now, ["PTTL", "a"])
                 let rest_pttl = run_command(mut restarted, now, ["PTTL", "a"])
-                live_get == rest_get && live_pttl == rest_pttl && live.entries.len() == restarted.entries.len()
+                live_get == rest_get && live_pttl == rest_pttl && store_len(live) == store_len(restarted)
             }
         } catch {
             CorruptLog { .. } => false,
@@ -380,8 +382,314 @@ test "hot path commands perform zero heap allocations" {
         defer aof_close(move aof)
         let spans: Vec<Span> = Vec.with_capacity(ARG_LIMIT)
         let out = std.bytes.Bytes.with_capacity(256)
-        set(mut store, "k", "1234567890", NO_EXPIRY)
+        set(mut store, "k", "1234567890", NO_EXPIRY, 0)
         assert run_hot_zero_alloc(mut store, mut session, mut aof, mut spans, mut out)
         assert out.to_str()? == "+PONG\r\n$2\r\nhi\r\n$10\r\n1234567890\r\n$-1\r\n+OK\r\n:6\r\n:5\r\n:-1\r\n:-1\r\n:1\r\n"
     }
+}
+
+test "inline integer counters round-trip across GET, SET, and AOF" {
+    provide { std.sys.MemFs() } {
+        let store = Store {}
+        {
+            let aof = aof_open("int.aof", .Always, 0, mut store, 0, 1000)?
+            defer aof_close(move aof)
+            assert exec_with_aof(mut store, mut aof, 0, 1000, ["SET", "c", "41"]) == "+OK\r\n"
+            assert exec_with_aof(mut store, mut aof, 1, 1000, ["INCR", "c"]) == ":42\r\n"
+            if lookup(mut store, "c", 1) is .Some(idx) {
+                assert entry_is_int(store, idx)
+                assert entry_int(store, idx) == 42
+            } else {
+                assert false
+            }
+            assert exec_with_aof(mut store, mut aof, 2, 1000, ["GET", "c"]) == "$2\r\n42\r\n"
+            assert exec_with_aof(mut store, mut aof, 3, 1000, ["MGET", "c"]) == "*1\r\n$2\r\n42\r\n"
+            assert exec_with_aof(mut store, mut aof, 4, 1000, ["SET", "c", "100"]) == "+OK\r\n"
+            assert exec_with_aof(mut store, mut aof, 5, 1000, ["DECRBY", "c", "7"]) == ":93\r\n"
+            aof_flush(mut aof, 5)?
+            aof_compact(mut aof, mut store, 6, 1006)?
+        }
+
+        let reopened = Store {}
+        let aof2 = aof_open("int.aof", .Always, 0, mut reopened, 7, 1007)?
+        defer aof_close(move aof2)
+        if lookup(mut reopened, "c", 7) is .Some(idx) {
+            assert entry_is_int(reopened, idx)
+            assert entry_int(reopened, idx) == 93
+        } else {
+            assert false
+        }
+        assert reopened.used_bytes == store.used_bytes
+        assert run_command(mut reopened, 8, ["GET", "c"]) == "$2\r\n93\r\n"
+    }
+}
+
+test "maxmemory policies enforce limits and evict matching keys" {
+    // noeviction rejects writes and MSET atomically without altering existing state.
+    let s_no = Store { max_memory: 109, eviction: .NoEviction }
+    assert run_command(mut s_no, 0, ["SET", "a", "123456"]) == "+OK\r\n"
+    assert run_command(mut s_no, 1, ["SET", "b", "123456", "GET"]) == "-OOM command not allowed when used memory > 'maxmemory'\r\n"
+    assert run_command(mut s_no, 2, ["MSET", "c", "1", "d", "123456"]) == "-OOM command not allowed when used memory > 'maxmemory'\r\n"
+    assert run_command(mut s_no, 3, ["GET", "a"]) == "$6\r\n123456\r\n"
+    assert run_command(mut s_no, 4, ["GET", "c"]) == "$-1\r\n"
+    assert store_len(s_no) == 1
+
+    // allkeys-lru evicts the oldest key and logs a deletion to AOF.
+    provide { std.sys.MemFs() } {
+        let s_lru = Store { max_memory: 160, eviction: .AllKeysLru }
+        {
+            let aof = aof_open("evict.aof", .Always, 0, mut s_lru, 0, 1000)?
+            defer aof_close(move aof)
+            assert exec_with_aof(mut s_lru, mut aof, 1, 1000, ["SET", "old", "1234567890"]) == "+OK\r\n"
+            assert exec_with_aof(mut s_lru, mut aof, 20, 1000, ["SET", "new", "1234567890"]) == "+OK\r\n"
+            assert exec_with_aof(mut s_lru, mut aof, 30, 1000, ["SET", "hit", "1234567890"]) == "+OK\r\n"
+            assert s_lru.evicted_keys >= 1
+            aof_flush(mut aof, 30)?
+        }
+        let reopened = Store {}
+        let aof2 = aof_open("evict.aof", .Always, 0, mut reopened, 31, 1031)?
+        aof_close(move aof2)
+        assert store_len(reopened) == store_len(s_lru)
+    }
+
+    // volatile-lru and volatile-ttl refuse to evict persistent keys.
+    let s_vol = Store { max_memory: 120, eviction: .VolatileLru }
+    assert run_command(mut s_vol, 0, ["SET", "perm", "1234567890"]) == "+OK\r\n"
+    assert run_command(mut s_vol, 1, ["SET", "temp", "1234567890"]) == "-OOM command not allowed when used memory > 'maxmemory'\r\n"
+
+    let s_vttl = Store { max_memory: 170, eviction: .VolatileTtl }
+    assert run_command(mut s_vttl, 0, ["SET", "p", "1234567890"]) == "+OK\r\n"
+    assert run_command(mut s_vttl, 1, ["SET", "t", "1234567890", "EX", "10"]) == "+OK\r\n"
+    assert run_command(mut s_vttl, 2, ["SET", "n", "1234567890"]) == "+OK\r\n"
+    assert run_command(mut s_vttl, 3, ["GET", "p"]) == "$10\r\n1234567890\r\n"
+    assert run_command(mut s_vttl, 3, ["GET", "t"]) == "$-1\r\n"
+    assert s_vttl.evicted_keys == 1
+
+    // Overflowing DECRBY on a missing key must not evict existing keys.
+    let s_ov = Store { max_memory: 60, eviction: .AllKeysLru }
+    assert run_command(mut s_ov, 0, ["SET", "keep", "123456"]) == "+OK\r\n"
+    assert run_command(mut s_ov, 1, ["DECRBY", "missing", "-9223372036854775808"]) == "-ERR increment or decrement would overflow\r\n"
+    assert s_ov.evicted_keys == 0
+    assert run_command(mut s_ov, 2, ["GET", "keep"]) == "$6\r\n123456\r\n"
+
+    // MSET protects its own targets, bounds final used_bytes, and rejects oversized final state.
+    let s_mset = Store { max_memory: 120, eviction: .AllKeysLru }
+    assert run_command(mut s_mset, 0, ["SET", "old", "1234567890"]) == "+OK\r\n"
+    assert run_command(mut s_mset, 1, ["SET", "k", "1"]) == "+OK\r\n"
+    assert run_command(mut s_mset, 2, ["MSET", "k", "123456", "n", "123456"]) == "+OK\r\n"
+    assert s_mset.used_bytes <= s_mset.max_memory
+    let big_mset: Vec<u8> = Vec.filled(80, 'z')
+    assert run_command(mut s_mset, 3, ["MSET", "x", big_mset, "y", big_mset]) == "-OOM command not allowed when used memory > 'maxmemory'\r\n"
+
+    // Failed multi-victim eviction leaves store and AOF untouched.
+    provide { std.sys.MemFs() } {
+        let s_nd = Store { max_memory: 3400, eviction: .AllKeysLru }
+        {
+            let aof = aof_open("nondestructive.aof", .Always, 0, mut s_nd, 0, 1000)?
+            defer aof_close(move aof)
+            for i in 0..65 {
+                let key = "k$i"
+                assert exec_with_aof(mut s_nd, mut aof, i.to_i64(), 1000, ["SET", key, "v"]) == "+OK\r\n"
+            }
+            let too_big: Vec<u8> = Vec.filled(3330, 'b')
+            assert exec_with_aof(mut s_nd, mut aof, 100, 1000, ["SET", "big", too_big]) == "-OOM command not allowed when used memory > 'maxmemory'\r\n"
+            assert s_nd.evicted_keys == 0
+            assert store_len(s_nd) == 65
+            aof_flush(mut aof, 100)?
+        }
+        let reopened = Store {}
+        let aof2 = aof_open("nondestructive.aof", .Always, 0, mut reopened, 101, 1101)?
+        aof_close(move aof2)
+        assert store_len(reopened) == 65
+    }
+
+    // Past PXAT deletes instead of evicting existing keys.
+    let s_past = Store { max_memory: 120, eviction: .AllKeysLru }
+    assert run_command(mut s_past, 1000, ["SET", "keep", "123456"]) == "+OK\r\n"
+    let big_past: Vec<u8> = Vec.filled(2000, 'p')
+    assert run_command(mut s_past, 1000, ["SET", "big", big_past, "PXAT", "1"]) == "+OK\r\n"
+    assert s_past.evicted_keys == 0
+    assert run_command(mut s_past, 1000, ["GET", "keep"]) == "$6\r\n123456\r\n"
+    assert run_command(mut s_past, 1000, ["GET", "big"]) == "$-1\r\n"
+
+    // MSETNX deduplicates repeated keys before checking maxmemory.
+    let s_dup = Store { max_memory: 60, eviction: .NoEviction }
+    assert run_command(mut s_dup, 0, ["MSETNX", "dup", "1", "dup", "123456"]) == ":1\r\n"
+    assert run_command(mut s_dup, 0, ["GET", "dup"]) == "$6\r\n123456\r\n"
+
+    // Linear fallback avoids false OOM when random sampling collides near capacity.
+    for trial in 0..100 {
+        let s_fb = Store { max_memory: 700, eviction: .AllKeysLru, evict_rng: (trial + 1) * 0x9e3779b9u64 }
+        for i in 0..12 {
+            let key = "f$i"
+            assert run_command(mut s_fb, i.to_i64(), ["SET", key, "v"]) == "+OK\r\n"
+        }
+        let target: Vec<u8> = Vec.filled(520, 'x')
+        assert run_command(mut s_fb, 20, ["SET", "big", target]) == "+OK\r\n"
+        assert s_fb.used_bytes <= s_fb.max_memory
+    }
+}
+
+test "GETDEL, GETEX, absolute expiry, string, and conditional batch commands match RESP2 rules" {
+    let store = Store {}
+    assert run_command(mut store, 0, ["GETDEL", "missing"]) == "$-1\r\n"
+    assert run_command(mut store, 0, ["SET", "g", "hello"]) == "+OK\r\n"
+    assert run_command(mut store, 0, ["GETDEL", "g"]) == "$5\r\nhello\r\n"
+    assert run_command(mut store, 0, ["GET", "g"]) == "$-1\r\n"
+
+    assert run_command(mut store, 0, ["SET", "x", "val", "EX", "5"]) == "+OK\r\n"
+    assert run_command(mut store, 1000, ["GETEX", "x", "BAD"]) == "-ERR syntax error\r\n"
+    assert run_command(mut store, 1000, ["GETEX", "x", "EX", "0"]) == "-ERR invalid expire time in 'getex' command\r\n"
+    assert run_command(mut store, 1000, ["GETEX", "x", "PERSIST"]) == "$3\r\nval\r\n"
+    assert run_command(mut store, 1000, ["PTTL", "x"]) == ":-1\r\n"
+    assert run_command(mut store, 1000, ["GETEX", "x", "PXAT", "2500"]) == "$3\r\nval\r\n"
+    assert run_command(mut store, 1000, ["PTTL", "x"]) == ":1500\r\n"
+    assert run_command(mut store, 1000, ["GETEX", "x", "EXAT", "1"]) == "$3\r\nval\r\n"
+    assert run_command(mut store, 1000, ["GET", "x"]) == "$-1\r\n"
+
+    assert run_command(mut store, 0, ["SET", "t", "1"]) == "+OK\r\n"
+    assert run_command(mut store, 0, ["EXPIRETIME", "t"]) == ":-1\r\n"
+    assert run_command(mut store, 0, ["EXPIREAT", "t", "10"]) == ":1\r\n"
+    assert run_command(mut store, 0, ["EXPIRETIME", "t"]) == ":10\r\n"
+    assert run_command(mut store, 0, ["PEXPIREAT", "t", "12345"]) == ":1\r\n"
+    assert run_command(mut store, 0, ["PEXPIRETIME", "t"]) == ":12345\r\n"
+    assert run_command(mut store, 0, ["EXPIRETIME", "missing"]) == ":-2\r\n"
+    assert run_command(mut store, 0, ["PEXPIRETIME", "missing"]) == ":-2\r\n"
+    assert run_command(mut store, 0, ["SET", "e", "1", "EXAT", "0"]) == "-ERR invalid expire time in 'set' command\r\n"
+    assert run_command(mut store, 0, ["SET", "e", "1", "PXAT", "5000"]) == "+OK\r\n"
+    assert run_command(mut store, 0, ["PEXPIRETIME", "e"]) == ":5000\r\n"
+
+    assert run_command(mut store, 0, ["STRLEN", "missing"]) == ":0\r\n"
+    assert run_command(mut store, 0, ["APPEND", "s", "hi"]) == ":2\r\n"
+    assert run_command(mut store, 0, ["APPEND", "s", "!"]) == ":3\r\n"
+    assert run_command(mut store, 0, ["STRLEN", "s"]) == ":3\r\n"
+    assert run_command(mut store, 0, ["INCR", "n"]) == ":1\r\n"
+    assert run_command(mut store, 0, ["APPEND", "n", "23"]) == ":3\r\n"
+    assert run_command(mut store, 0, ["GET", "n"]) == "$3\r\n123\r\n"
+    let full: Vec<u8> = Vec.filled(BULK_LIMIT, 'a')
+    assert run_command(mut store, 0, ["SET", "cap", full]) == "+OK\r\n"
+    assert run_command(mut store, 0, ["APPEND", "cap", "b"]) == "-ERR value exceeds limit\r\n"
+
+    assert run_command(mut store, 0, ["SETNX", "u", "1"]) == ":1\r\n"
+    assert run_command(mut store, 0, ["SETNX", "u", "2"]) == ":0\r\n"
+    assert run_command(mut store, 0, ["GET", "u"]) == "$1\r\n1\r\n"
+    assert run_command(mut store, 0, ["MSETNX", "u", "9", "v", "2"]) == ":0\r\n"
+    assert run_command(mut store, 0, ["GET", "v"]) == "$-1\r\n"
+    assert run_command(mut store, 0, ["MSETNX", "v", "2", "w", "3"]) == ":1\r\n"
+    assert run_command(mut store, 0, ["GET", "v"]) == "$1\r\n2\r\n"
+    assert run_command(mut store, 0, ["GET", "w"]) == "$1\r\n3\r\n"
+
+    let s_oom = Store { max_memory: 80, eviction: .NoEviction }
+    assert run_command(mut s_oom, 0, ["SET", "a", "123456"]) == "+OK\r\n"
+    assert run_command(mut s_oom, 0, ["APPEND", "a", "123456789012345678901234567890"]) == "-OOM command not allowed when used memory > 'maxmemory'\r\n"
+    assert run_command(mut s_oom, 0, ["MSETNX", "b", "1", "c", "123456"]) == "-OOM command not allowed when used memory > 'maxmemory'\r\n"
+    assert run_command(mut s_oom, 0, ["GET", "b"]) == "$-1\r\n"
+}
+
+test "SCAN paginates with MATCH globs and skips expired keys, INFO filters sections" {
+    let store = Store {}
+    assert run_command(mut store, 0, ["SET", "user:1", "a"]) == "+OK\r\n"
+    assert run_command(mut store, 0, ["SET", "user:2", "b"]) == "+OK\r\n"
+    assert run_command(mut store, 0, ["SET", "user:3", "c", "EX", "1"]) == "+OK\r\n"
+    assert run_command(mut store, 0, ["SET", "item:a", "d"]) == "+OK\r\n"
+    assert run_command(mut store, 1000, ["SCAN", "-1"]) == "-ERR invalid cursor\r\n"
+    assert run_command(mut store, 1000, ["SCAN", "0", "COUNT", "0"]) == "-ERR syntax error\r\n"
+    let page1 = run_command(mut store, 1000, ["SCAN", "0", "COUNT", "1"])
+    assert page1.starts_with("*2\r\n")
+    assert !page1.starts_with("*2\r\n$1\r\n0\r\n")
+    // Deleting an already-returned key between pages must not skip remaining live keys.
+    let del_key: str = if page1.contains("user:1") { "user:1" } else if page1.contains("user:2") { "user:2" } else { "item:a" }
+    let first_end = {
+        let pos: u64 = 8
+        while pos < page1.len() && page1.byte(pos) != '\r' { pos += 1 }
+        pos
+    }
+    let next_cur = page1[8..first_end]
+    assert run_command(mut store, 1000, ["DEL", del_key]) == ":1\r\n"
+    let page2 = run_command(mut store, 1000, ["SCAN", next_cur, "COUNT", "10"])
+    let seen = "$page1$page2"
+    assert seen.contains("user:1")
+    assert seen.contains("user:2")
+    assert seen.contains("item:a")
+    let matched = run_command(mut store, 1000, ["SCAN", "0", "MATCH", "user:[12]", "COUNT", "10"])
+    assert matched.starts_with("*2\r\n$1\r\n0\r\n*")
+    assert !matched.contains("user:3")
+    assert !matched.contains("item:a")
+
+    let huge_key: Vec<u8> = Vec.filled(BULK_LIMIT, 'k')
+    let s_big = Store {}
+    assert run_command(mut s_big, 0, ["SET", huge_key, "v"]) == "+OK\r\n"
+    let big_scan = run_command(mut s_big, 0, ["SCAN", "0", "COUNT", "10"])
+    assert big_scan.contains("$65536\r\n")
+
+    // Deleting keys returned on earlier SCAN pages must not skip remaining live keys.
+    let s_scan = Store {}
+    for i in 0..30 {
+        let key = "sk:$i"
+        assert run_command(mut s_scan, 0, ["SET", key, "1"]) == "+OK\r\n"
+    }
+    let collected = ""
+    let cursor: str = "0"
+    let first_page = true
+    for _ in 0..100 {
+        let page = run_command(mut s_scan, 0, ["SCAN", cursor, "COUNT", "1"])
+        collected.push(page)
+        if first_page {
+            first_page = false
+            for i in 0..30 {
+                let candidate = "sk:$i\r\n"
+                if page.contains(candidate) {
+                    let _ = run_command(mut s_scan, 0, ["DEL", "sk:$i"])
+                }
+            }
+        }
+        let end = {
+            let pos: u64 = 8
+            while pos < page.len() && page.byte(pos) != '\r' { pos += 1 }
+            pos
+        }
+        cursor = page[8..end].clone()
+        if cursor == "0" { break }
+    }
+    assert cursor == "0"
+    for i in 0..30 {
+        assert collected.contains("sk:$i\r\n")
+    }
+
+    // Multiple 64 KiB keys paginate cleanly without exceeding MAX_REPLY.
+    let s_many_big = Store {}
+    let prefix: Vec<u8> = Vec.filled(BULK_LIMIT - 4, 'm')
+    for i in 0..20 {
+        let key = std.bytes.Bytes.new()
+        key.push_bytes(prefix)
+        key.push_u64(i + 1000)
+        assert run_command(mut s_many_big, 0, ["SET", key, "1"]) == "+OK\r\n"
+    }
+    let big_cur: str = "0"
+    let big_seen: u64 = 0
+    for _ in 0..64 {
+        let page = run_command(mut s_many_big, 0, ["SCAN", big_cur, "COUNT", "20"])
+        assert page.len() <= MAX_REPLY
+        for i in 0..20 {
+            let tag = "mmmm${i + 1000}\r\n"
+            if page.contains(tag) { big_seen += 1 }
+        }
+        let cstart: u64 = 4
+        while cstart < page.len() && page.byte(cstart) != '\n' { cstart += 1 }
+        cstart += 1
+        let cend = cstart
+        while cend < page.len() && page.byte(cend) != '\r' { cend += 1 }
+        big_cur = page[cstart..cend].clone()
+        if big_cur == "0" { break }
+    }
+    assert big_cur == "0"
+    assert big_seen == 20
+
+    let srv = run_command(mut store, 1000, ["INFO", "server"])
+    assert srv.contains("# Server\r\n")
+    assert !srv.contains("# Memory\r\n")
+    let mem = run_command(mut store, 1000, ["INFO", "memory"])
+    assert mem.contains("# Memory\r\n")
+    assert !mem.contains("# Server\r\n")
+    assert run_command(mut store, 1000, ["INFO", "unknown"]) == "$0\r\n\r\n"
 }

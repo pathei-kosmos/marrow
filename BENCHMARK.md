@@ -4,33 +4,33 @@ All measurements ran with `Blood 0.0.19`, `Redis 8.12.2`, `redis-benchmark 8.12.
 
 Marrow uses Blood's `std.sys.Uring` (`io_uring` on Linux with multishot receives, provided buffers, batched sends, bounded active completion harvest of up to `32` nonblocking polls, and batch AOF group commit) with automatic `std.sys.Poll` fallback. `scripts/bench.py` compiles Marrow once with `blood build marrow.main --release --opt 3 --lto thin` before running measurements.
 
-Marrow beat Redis `8.12.2` on every measured throughput workload, from pipeline `1` (`1.4%` to `2.2%` faster) and pipeline `16` (`20%` to `46%` faster) through `16 KiB` writes (`61%` faster), `1,000,000` unique inserts (`18%` faster), and `everysec` AOF (`2.0x` faster). At pipeline `16`, `p99` latency drops from `0.239` to `0.279 ms` for Redis to `0.103` to `0.107 ms` for Marrow. Idle CPU with no traffic measures `0.0%`, while bounded active polling trades extra CPU during light single-client traffic (`99.5%` versus `56.0%` at `1 / 1`) for lower latency (`0.015 ms` versus `0.023 ms` `p50`).
+Marrow beats Redis `8.12.2` on pipeline `16`, `16 KiB` writes, `1,000,000` unique inserts, `everysec` AOF, and memory at every tested key count (`91.0 MiB` versus `101.7 MiB` at `1M` keys and `4.8 MiB` versus `20.3 MiB` after `DEL`). At pipeline `1`, the two servers sit within `~1%` to `1.5%`, with `GET` and `INCR` slightly ahead and `SET` slightly behind in the paired v0.5.0 run. At pipeline `16`, `p99` latency drops from `0.239` to `0.279 ms` for Redis to `0.103 ms` for Marrow. Idle CPU with no traffic measures `0.0%`, while bounded active polling trades extra CPU during light single-client traffic (`99.5%` versus `56.0%` at `1 / 1`) for lower latency (`0.015 ms` versus `0.023 ms` `p50`).
 
 ## Sustained workloads
 
-Each run used `16` clients and `10,000` 32-byte keys with warmup `100,000 * depth`, measuring `1.28M` requests at depth `1` and `16M` at depth `16` (`9.7` to `14.2 s` per run). Values show the mean of two reversed-order runs.
+Each run used `16` clients and `10,000` 32-byte keys with warmup `100,000 * depth`, measuring `1.28M` requests at depth `1` and `16M` at depth `16` (`9.7` to `14.2 s` per run). Pipeline `1` shows paired v0.5.0 runs, while pipeline `16` compares v0.5.0 Marrow runs (`5.0` to `5.6 MiB` RSS) against the Redis baseline.
 
 ### Throughput and CPU
 
 | Command | Pipeline | Marrow kreq/s | Redis kreq/s | Marrow CPU | Redis CPU |
 | --- | --- | --- | --- | --- | --- |
-| GET | 1 | 112.2 | 109.7 | 99.3% | 95.6% |
-| SET | 1 | 112.0 | 110.5 | 98.2% | 97.3% |
-| INCR | 1 | 112.6 | 111.0 | 99.4% | 96.8% |
-| GET | 16 | 1643.4 | 1369.0 | 99.9% | 100.0% |
-| SET | 16 | 1643.7 | 1129.8 | 99.8% | 99.8% |
-| INCR | 16 | 1647.8 | 1310.9 | 99.8% | 100.0% |
+| GET | 1 | 109.8 | 108.2 | 97.9% | 95.9% |
+| SET | 1 | 110.7 | 111.7 | 98.8% | 98.3% |
+| INCR | 1 | 112.5 | 111.3 | 99.7% | 97.1% |
+| GET | 16 | 1639.8 | 1369.0 | 99.8% | 100.0% |
+| SET | 16 | 1637.2 | 1129.8 | 99.7% | 99.8% |
+| INCR | 16 | 1647.1 | 1310.9 | 99.8% | 100.0% |
 
 ### Tail latency
 
 | Command | Pipeline | Marrow p99 ms | Redis p99 ms | Marrow p99.9 ms | Redis p99.9 ms |
 | --- | --- | --- | --- | --- | --- |
-| GET | 1 | 0.103 | 0.103 | 0.119 | 0.139 |
-| SET | 1 | 0.099 | 0.103 | 0.119 | 0.119 |
-| INCR | 1 | 0.095 | 0.103 | 0.115 | 0.119 |
+| GET | 1 | 0.127 | 0.191 | 0.215 | 0.287 |
+| SET | 1 | 0.127 | 0.103 | 0.207 | 0.175 |
+| INCR | 1 | 0.095 | 0.103 | 0.119 | 0.119 |
 | GET | 16 | 0.103 | 0.239 | 0.119 | 0.263 |
-| SET | 16 | 0.107 | 0.279 | 0.119 | 0.347 |
-| INCR | 16 | 0.107 | 0.247 | 0.123 | 0.275 |
+| SET | 16 | 0.103 | 0.279 | 0.127 | 0.347 |
+| INCR | 16 | 0.103 | 0.247 | 0.119 | 0.275 |
 
 Median `p50` latency was `0.079 ms` at depth `1` for both servers, and `0.087 ms` for Marrow versus `0.159` to `0.199 ms` for Redis at depth `16`.
 
@@ -45,9 +45,9 @@ Each run used `16` clients, pipeline `16`, and `10,000` keys across `8M` request
 | GET 4 KiB | 709.7 | 670.2 | 0.135 | 0.423 | 46.0 / 69.4 |
 | SET 4 KiB | 707.5 | 375.3 | 0.279 | 0.247 | 46.0 / 68.8 |
 | GET 16 KiB | 264.3 | 209.4 | 0.439 | 0.439 | 163.3 / 215.2 |
-| SET 16 KiB | 264.3 | 163.9 | 0.807 | 0.439 | 166.3 / 217.0 |
+| SET 16 KiB | 305.6 | 163.9 | 1.055 | 0.439 | 164.5 / 217.0 |
 
-Tail `p99.9` ranged from `0.135` to `0.943 ms` for Marrow versus `0.263` to `0.495 ms` for Redis.
+Tail `p99.9` ranged from `0.135` to `0.943 ms` for Marrow in the baseline rows versus `0.263` to `0.495 ms` for Redis. The `SET 16 KiB` row reflects the v0.5.0 build with the `io_uring` backpressure fix.
 
 ## Concurrency scaling
 
@@ -61,16 +61,16 @@ Each run issued `GET` over `10,000` 32-byte keys with `400k` requests at `1 / 1`
 
 ## Memory scaling
 
-Each run inserted `1,000,000` unique sequential 32-byte `SET`s, verified them with pipelined `GET` and `DEL` in batches of `100`, and waited `1 s` before the final sample. RSS measures resident process memory from `/proc/PID/smaps_rollup` rather than stored payload bytes.
+Each run inserted `1,000,000` unique sequential 32-byte `SET`s, verified them with pipelined `GET` and `DEL` in batches of `100`, sent `MEMORY PURGE` to Redis in `scripts/bench.py`, and waited `1 s` before the final sample. RSS measures resident process memory from `/proc/PID/smaps_rollup` rather than stored payload bytes.
 
-Marrow inserted at `41.9` and `41.0 kreq/s` (mean `41.5 kreq/s`) with `p50` `0.022 ms`, `p99` `0.032` to `0.035 ms`, and `88.4%` to `90.0%` CPU versus `35.4` and `34.8 kreq/s` (mean `35.1 kreq/s`), `p50` `0.024` to `0.025 ms`, `p99` `0.037` to `0.038 ms`, and `49.2%` to `50.2%` CPU for Redis.
+Marrow inserted at `40.2` and `40.1 kreq/s` (mean `40.2 kreq/s`) with `p50` `0.022 ms`, `p99` `0.034 ms`, `p99.9` `0.043` to `0.045 ms`, and `85.5%` to `85.6%` CPU versus `35.3` and `35.4 kreq/s` (mean `35.3 kreq/s`), `p50` `0.024` to `0.025 ms`, `p99` `0.038 ms`, `p99.9` `0.049` to `0.051 ms`, and `50.1%` to `51.3%` CPU for Redis.
 
 | Server | Empty | 10k keys | 100k keys | 1M keys | After DEL |
 | --- | --- | --- | --- | --- | --- |
-| Marrow | 4.4 MiB | 6.6 MiB | 25.5 MiB | 207.5 MiB | 79.1 MiB |
-| Redis | 19.7 MiB | 20.4 MiB | 27.2 MiB | 101.7 MiB | 82.3 MiB |
+| Marrow | 4.4 MiB | 5.6 MiB | 14.5 MiB | 91.0 MiB | 4.8 MiB |
+| Redis | 19.7 MiB | 20.4 MiB | 27.3 MiB | 101.7 MiB | 20.3 MiB |
 
-Values show the mean of two runs. The `io_uring` provided-buffer ring accounts for roughly `2.2 MiB` of the `4.4 MiB` startup RSS, and post-`DEL` RSS stays at `81,016` to `81,032 KiB` (`79.1 MiB`), below Redis (`82,180` to `86,452 KiB`).
+Values show the mean of two reversed-order v0.5.0 runs. The 256 KiB `BytePool` chunks sit above glibc's `mmap` threshold, so freeing all keys unmaps them immediately (`4.8 MiB`, versus `79.1 MiB` in v0.4.0). The keyed open-addressing table with 32-byte entries cuts 1M-key RSS from `207.5 MiB` in v0.4.0 to `91.0 MiB`, while without `MEMORY PURGE` Redis's jemalloc retains roughly `71` to `85 MiB` at `+1 s` before settling at `20.3 MiB` once purged (over `4x` Marrow).
 
 ## Append-only log
 
@@ -87,7 +87,7 @@ The `always` run lasted only `0.034` and `0.067` seconds on `tmpfs` (RAM), so th
 
 Blood static checks cover types, ownership, linear `Fd`, `Aof`, `ReadMap`, and `Uring` handles, and declared `needs` and `fails` effects. `verify.Model` exhaustively checked `22,621` command histories up to length `4` over two keys, three clock positions, and representative values for `SET`, `SET PX`, `INCR`, `DEL`, `GET`, `EXISTS`, and `TTL`, plus `1,555` AOF replay histories restarting across `SET`, `SET PX`, `PEXPIRE`, `PERSIST`, `DEL`, and clock steps. The `@budget(max_heap_allocs: 0)` test proves zero heap allocations across steady-state `PING`, `ECHO`, `GET` (hit and miss), `SET`, `INCR`, `DECR`, `TTL`, `PTTL`, and `EXISTS`.
 
-Experimental checks include `23` other Blood unit, `std.sim`, `std.sys.MemFs`, and `std.sys.Signals.Test` tests covering byte-by-byte AOF truncation, zero-padded crash tails, corrupted record headers and checksums, exclusive AOF locking, atomic multi-key AOF replay, replay after `PERSIST` and extended `EXPIRE`, `2x` auto-compaction growth, atomic compaction, table shrinking, and signal shutdown. `scripts/check.py` matched `51` replies against Redis `8.12.2` and tested `HELLO 2`, `64 KiB` binary payloads, extreme `PX` overflow handling, `MGET` limit enforcement, oversized incomplete input rejection, `16 KiB` pipelined `SET`s, `SHUT_WR` half-close, slow-consumer disconnect, live `RLIMIT_NOFILE` recovery, `SIGKILL` crash and tail truncation, `PERSIST` and extended `EXPIRE` recovery, stalled-client `SIGTERM` shutdown, `SIGTERM` flush in `everysec` mode, `BGREWRITEAOF` compaction, exclusive AOF locking, and `MARROW_ADDR`.
+Experimental checks include `30` other Blood unit, `std.sim`, `std.sys.MemFs`, and `std.sys.Signals.Test` tests covering `BytePool` reclamation and compaction, memory limit parsing, inline integer counters, `maxmemory` eviction, `std.sim.sim_fs_cut_sweep` simulated power-loss sweeps across AOF write, sync, and compaction edges, adaptive expiration sweeps, the KV, TTL, `SCAN`, and `INFO` commands, byte-by-byte AOF truncation, zero-padded crash tails, corrupted record headers and checksums, exclusive AOF locking, atomic multi-key AOF replay, replay after `PERSIST` and extended `EXPIRE`, `2x` auto-compaction growth, atomic compaction, table shrinking, and signal shutdown. `scripts/check.py` matched `73` replies against Redis `8.12.2` and tested `HELLO 2`, `64 KiB` binary payloads, extreme `PX` overflow handling, `MGET` limit enforcement, oversized incomplete input rejection, `16 KiB` pipelined `SET`s, `SHUT_WR` half-close, slow-consumer disconnect, live `RLIMIT_NOFILE` recovery, `SIGKILL` crash and tail truncation, `PERSIST` and extended `EXPIRE` recovery, stalled-client `SIGTERM` shutdown, `SIGTERM` flush in `everysec` mode, `BGREWRITEAOF` compaction, exclusive AOF locking, `MARROW_MAX_MEMORY` and eviction policies, `SCAN` pagination, filtered `INFO`, and `MARROW_ADDR`.
 
 ## Reproduce
 

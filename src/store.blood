@@ -1,85 +1,610 @@
 namespace marrow
 
 const NO_EXPIRY: i64 = std.i64.MIN
+const ENTRY_OVERHEAD: u64 = 48
 
+// 256 KiB exceeds glibc's default mmap threshold so freed chunks unmap immediately.
+priv const CHUNK_SIZE: u64 = 262144
+priv const REF_LEN_MASK: u64 = 0x1ffffu64
+priv const REF_OFF_SHIFT: u64 = 17
+priv const REF_OFF_MASK: u64 = 0x3ffffu64
+priv const REF_CHUNK_SHIFT: u64 = 35
+priv const EMPTY_REF: u64 = 0u64
+
+priv const META_HASH_MASK: u64 = 0xffffffffu64
+priv const META_FLAG_INT: u64 = 1u64 << 32
+priv const META_LRU_SHIFT: u64 = 33
+priv const META_LRU_MASK: u64 = 0x7fffffffu64
+priv const META_KEEP_LOW: u64 = 0x1ffffffffu64
+
+priv const CTRL_EMPTY: u8 = 0u8
+priv const EVICT_SAMPLES: u64 = 5
+priv const EVICT_MAX_STEPS: u64 = 64
+
+@derive(Copy)
+enum EvictionPolicy {
+    NoEviction,
+    AllKeysLru,
+    VolatileLru,
+    VolatileTtl,
+}
+
+fn parse_eviction_policy(value: str) -> Option<EvictionPolicy> {
+    if value == "noeviction" {
+        .Some(.NoEviction)
+    } else if value == "allkeys-lru" {
+        .Some(.AllKeysLru)
+    } else if value == "volatile-lru" {
+        .Some(.VolatileLru)
+    } else if value == "volatile-ttl" {
+        .Some(.VolatileTtl)
+    } else {
+        .None
+    }
+}
+
+fn eviction_policy_name(policy: EvictionPolicy) -> str {
+    match policy {
+        .NoEviction => "noeviction",
+        .AllKeysLru => "allkeys-lru",
+        .VolatileLru => "volatile-lru",
+        .VolatileTtl => "volatile-ttl",
+    }
+}
+
+@derive(Copy)
+struct OutOfMemory {}
+
+@derive(Copy)
 struct Entry {
-    value: Vec<u8>,
+    key_ref: u64,
+    val_word: u64,
     expires_at_ms: i64,
+    meta: u64,
+}
+
+priv struct Chunk {
+    data: Vec<u8> = [],
+    live_bytes: u32 = 0u32,
+}
+
+priv struct BytePool {
+    chunks: Vec<Chunk> = [],
+    free_chunks: Vec<u32> = [],
+    active: u64 = 0,
+    has_active: bool = false,
+    live_bytes: u64 = 0,
+    used_bytes: u64 = 0,
 }
 
 struct Store {
-    entries: std.SecureMap<Vec<u8>, Entry> = std.SecureMap.with_key(std.crypto.SipKey.from_bytes([0u8; 16])),
+    entries: Vec<Entry> = [],
+    slots: Vec<u32> = [],
+    ctrl: Vec<u8> = [],
+    pool: BytePool = BytePool {},
+    scratch: Vec<u8> = [],
     sip_key: std.crypto.SipKey = std.crypto.SipKey.from_bytes([0u8; 16]),
     cursor: u64 = 0,
+    compact_cursor: u64 = 0,
+    evict_rng: u64 = 0x9e3779b97f4a7c15u64,
     peak_len: u64 = 0,
+    used_bytes: u64 = 0,
+    max_memory: u64 = 0,
+    eviction: EvictionPolicy = .NoEviction,
+    evicted_keys: u64 = 0,
 }
 
-fn store_new() -> Store needs { std.sys.Random } fails { std.os.Errno } {
+fn store_new(max_memory: u64, eviction: EvictionPolicy) -> Store needs { std.sys.Random } fails { std.os.Errno } {
     let sip_key = std.crypto.SipKey.random()?
-    Store { entries: std.SecureMap.with_key(sip_key), sip_key }
+    let evict_rng = sip_key.hash13("evict") | 1u64
+    Store { sip_key, evict_rng, max_memory, eviction }
+}
+
+@inline
+priv fn pack_ref(chunk: u64, off: u64, len: u64) -> u64 {
+    (chunk << REF_CHUNK_SHIFT) | ((off & REF_OFF_MASK) << REF_OFF_SHIFT) | (len & REF_LEN_MASK)
+}
+
+@inline
+priv fn ref_len(r: u64) -> u64 {
+    r & REF_LEN_MASK
+}
+
+@inline
+priv fn ref_off(r: u64) -> u64 {
+    (r >> REF_OFF_SHIFT) & REF_OFF_MASK
+}
+
+@inline
+priv fn ref_chunk(r: u64) -> u64 {
+    r >> REF_CHUNK_SHIFT
+}
+
+@inline
+priv fn pack_meta(h32: u64, is_int: bool, now_ms: i64) -> u64 {
+    let flag: u64 = if is_int { META_FLAG_INT } else { 0u64 }
+    let lru = now_ms.to_u64() & META_LRU_MASK
+    (lru << META_LRU_SHIFT) | flag | (h32 & META_HASH_MASK)
+}
+
+@inline
+priv fn meta_h32(meta: u64) -> u64 {
+    meta & META_HASH_MASK
+}
+
+@inline
+priv fn meta_is_int(meta: u64) -> bool {
+    (meta & META_FLAG_INT) != 0u64
+}
+
+@inline
+priv fn meta_lru(meta: u64) -> u64 {
+    (meta >> META_LRU_SHIFT) & META_LRU_MASK
+}
+
+@inline
+priv fn meta_touch(meta: u64, now_ms: i64) -> u64 {
+    let lru = now_ms.to_u64() & META_LRU_MASK
+    (lru << META_LRU_SHIFT) | (meta & META_KEEP_LOW)
+}
+
+@overflow(wrap)
+priv fn lru_age(now_ms: i64, lru: u64) -> u64 {
+    ((now_ms.to_u64() & META_LRU_MASK) - lru) & META_LRU_MASK
+}
+
+@overflow(wrap)
+priv fn hash_key(sip_key: std.crypto.SipKey, key: [u8]) -> u64 {
+    let h = sip_key.hash13(key)
+    (h ^ (h >> 32)) & META_HASH_MASK
+}
+
+@inline
+priv fn ctrl_tag(h32: u64) -> u8 {
+    ((h32 >> 24) | 0x80u64).to_u8()
+}
+
+@overflow(wrap)
+priv fn xorshift64(state: u64) -> u64 {
+    let s = if state == 0u64 { 0x9e3779b97f4a7c15u64 } else { state }
+    s = s ^ (s << 13)
+    s = s ^ (s >> 7)
+    s = s ^ (s << 17)
+    s
+}
+
+@inline
+fn store_len(store: Store) -> u64 {
+    store.entries.len()
+}
+
+@inline
+fn entry_bytes(e: Entry) -> u64 {
+    let vlen: u64 = if meta_is_int(e.meta) { 0 } else { ref_len(e.val_word) }
+    ENTRY_OVERHEAD + ref_len(e.key_ref) + vlen
+}
+
+@inline
+fn entry_key(store: Store, idx: u64) -> [u8] from { store } {
+    pool_slice(store.pool, store.entries[idx].key_ref)
+}
+
+@inline
+fn entry_expiry(store: Store, idx: u64) -> i64 {
+    store.entries[idx].expires_at_ms
+}
+
+@inline
+fn entry_hash_lo(store: Store, idx: u64) -> u64 {
+    meta_h32(store.entries[idx].meta)
+}
+
+@inline
+fn entry_is_int(store: Store, idx: u64) -> bool {
+    meta_is_int(store.entries[idx].meta)
+}
+
+@inline
+fn entry_int(store: Store, idx: u64) -> i64 {
+    store.entries[idx].val_word.to_i64()
+}
+
+@inline
+fn entry_bytes_val(store: Store, idx: u64) -> [u8] from { store } {
+    pool_slice(store.pool, store.entries[idx].val_word)
+}
+
+fn entry_value_len(store: Store, idx: u64) -> u64 {
+    if entry_is_int(store, idx) {
+        i64_decimal_len(entry_int(store, idx))
+    } else {
+        ref_len(store.entries[idx].val_word)
+    }
+}
+
+fn wall_expiry(mono_end: i64, wall_offset_ms: i64) -> i64 {
+    if mono_end == NO_EXPIRY { return NO_EXPIRY }
+    try { mono_end.checked_add(wall_offset_ms)? } catch { std.Overflow {} => std.i64.MAX }
+}
+
+fn u64_digits(n: u64) -> u64 {
+    let v = n
+    let digits: u64 = 1
+    while v >= 10 {
+        v /= 10
+        digits += 1
+    }
+    digits
+}
+
+fn i64_decimal_len(v: i64) -> u64 {
+    if v == std.i64.MIN { return 20 }
+    if v < 0 {
+        1 + u64_digits((0 - v).to_u64())
+    } else {
+        u64_digits(v.to_u64())
+    }
+}
+
+fn value_reply_len(store: Store, idx: u64) -> u64 {
+    let e = store.entries[idx]
+    let vlen: u64 = if meta_is_int(e.meta) {
+        i64_decimal_len(e.val_word.to_i64())
+    } else {
+        ref_len(e.val_word)
+    }
+    1 + u64_digits(vlen) + 2 + vlen + 2
+}
+
+@inline
+fn write_bulk_value(store: Store, idx: u64, mut out: std.bytes.Bytes) {
+    let e = store.entries[idx]
+    if meta_is_int(e.meta) {
+        let v = e.val_word.to_i64()
+        let vlen = i64_decimal_len(v)
+        out.reserve(vlen + 24)
+        out.push_byte('$')
+        out.push_u64(vlen)
+        out.push_str("\r\n")
+        out.push_i64(v)
+        out.push_str("\r\n")
+    } else {
+        bulk(mut out, pool_slice(store.pool, e.val_word))
+    }
+}
+
+priv fn pool_alloc(mut pool: BytePool, bytes: [u8]) -> u64 {
+    let len = bytes.len()
+    if len == 0 { return EMPTY_REF }
+    let cid: u64 = if pool.has_active && pool.chunks[pool.active].data.len() + len <= CHUNK_SIZE {
+        pool.active
+    } else if !pool.free_chunks.is_empty() {
+        let last = pool.free_chunks.len() - 1
+        let reused = pool.free_chunks[last].to_u64()
+        pool.free_chunks.truncate(last)
+        let data: Vec<u8> = Vec.with_capacity_u8(CHUNK_SIZE)
+        pool.chunks[reused].data = move data
+        pool.chunks[reused].live_bytes = 0u32
+        pool.active = reused
+        pool.has_active = true
+        reused
+    } else {
+        let next = pool.chunks.len()
+        let data: Vec<u8> = Vec.with_capacity_u8(CHUNK_SIZE)
+        pool.chunks.push(Chunk { data: move data, live_bytes: 0u32 })
+        pool.active = next
+        pool.has_active = true
+        next
+    }
+    let off = pool.chunks[cid].data.len()
+    pool.chunks[cid].data.push_bytes(bytes)
+    pool.chunks[cid].live_bytes = (pool.chunks[cid].live_bytes.to_u64() + len).to_u32()
+    pool.live_bytes += len
+    pool.used_bytes += len
+    pack_ref(cid, off, len)
+}
+
+priv fn pool_free(mut pool: BytePool, r: u64) {
+    let len = ref_len(r)
+    if len == 0 { return }
+    let cid = ref_chunk(r)
+    pool.chunks[cid].live_bytes = (pool.chunks[cid].live_bytes.to_u64() - len).to_u32()
+    pool.live_bytes -= len
+    if pool.chunks[cid].live_bytes == 0u32 {
+        pool.used_bytes -= pool.chunks[cid].data.len()
+        if pool.has_active && pool.active == cid {
+            pool.chunks[cid].data.clear()
+        } else {
+            pool.chunks[cid].data = []
+            pool.free_chunks.push(cid.to_u32())
+        }
+    }
+}
+
+priv fn pool_overwrite(mut pool: BytePool, old_ref: u64, new_bytes: [u8]) -> u64 {
+    let nlen = new_bytes.len()
+    if nlen == 0 {
+        pool_free(mut pool, old_ref)
+        return EMPTY_REF
+    }
+    let olen = ref_len(old_ref)
+    if olen >= nlen {
+        let cid = ref_chunk(old_ref)
+        let off = ref_off(old_ref)
+        std.Vec.copy_from_slice(mut pool.chunks[cid].data, off, new_bytes, 0, nlen)
+        let saved = olen - nlen
+        pool.chunks[cid].live_bytes = (pool.chunks[cid].live_bytes.to_u64() - saved).to_u32()
+        pool.live_bytes -= saved
+        pack_ref(cid, off, nlen)
+    } else {
+        let fresh = pool_alloc(mut pool, new_bytes)
+        pool_free(mut pool, old_ref)
+        fresh
+    }
+}
+
+@inline
+priv fn pool_slice(pool: BytePool, r: u64) -> [u8] from { pool } {
+    let len = ref_len(r)
+    if len == 0 { return [] }
+    let cid = ref_chunk(r)
+    let off = ref_off(r)
+    pool.chunks[cid].data[off..off + len]
+}
+
+priv fn is_sparse_chunk(pool: BytePool, r: u64) -> bool {
+    if ref_len(r) == 0 { return false }
+    let cid = ref_chunk(r)
+    if pool.has_active && cid == pool.active { return false }
+    pool.chunks[cid].live_bytes.to_u64() * 4 < pool.chunks[cid].data.len()
+}
+
+priv fn pool_relocate(mut pool: BytePool, mut scratch: Vec<u8>, old_ref: u64) -> u64 {
+    scratch.clear()
+    scratch.push_bytes(pool_slice(pool, old_ref))
+    let fresh = pool_alloc(mut pool, scratch)
+    pool_free(mut pool, old_ref)
+    fresh
+}
+
+@cold
+priv fn compact_step(mut store: Store) {
+    if store.pool.used_bytes <= store.pool.live_bytes * 2 + CHUNK_SIZE * 4 || store.entries.is_empty() {
+        return
+    }
+    if store.compact_cursor == 0 || store.compact_cursor > store.entries.len() {
+        store.compact_cursor = store.entries.len()
+    }
+    for _ in 0..64 {
+        if store.compact_cursor == 0 { break }
+        store.compact_cursor -= 1
+        let i = store.compact_cursor
+        let kref = store.entries[i].key_ref
+        if is_sparse_chunk(store.pool, kref) {
+            store.entries[i].key_ref = pool_relocate(mut store.pool, mut store.scratch, kref)
+        }
+        if !meta_is_int(store.entries[i].meta) {
+            let vref = store.entries[i].val_word
+            if is_sparse_chunk(store.pool, vref) {
+                store.entries[i].val_word = pool_relocate(mut store.pool, mut store.scratch, vref)
+            }
+        }
+    }
 }
 
 priv fn expired(entry: Entry, now_ms: i64) -> bool {
     entry.expires_at_ms != NO_EXPIRY && now_ms >= entry.expires_at_ms
 }
 
+@overflow(wrap)
+priv fn table_rehash(mut store: Store, new_cap: u64) {
+    let cap: u64 = if new_cap < 16 { 16 } else { new_cap }
+    let ctrl: Vec<u8> = Vec.filled(cap, CTRL_EMPTY)
+    let slots: Vec<u32> = Vec.filled(cap, 0u32)
+    let mask = cap - 1
+    for i in 0..store.entries.len() {
+        let h32 = meta_h32(store.entries[i].meta)
+        let tag = ctrl_tag(h32)
+        let s = h32 & mask
+        while ctrl[s] != CTRL_EMPTY {
+            s = (s + 1) & mask
+        }
+        ctrl[s] = tag
+        slots[s] = i.to_u32()
+    }
+    store.ctrl = move ctrl
+    store.slots = move slots
+}
+
+priv fn table_ensure_cap(mut store: Store) {
+    let cap = store.ctrl.len()
+    if cap == 0 {
+        table_rehash(mut store, 16)
+    } else if (store.entries.len() + 1) * 4 > cap * 3 {
+        table_rehash(mut store, cap * 2)
+    }
+}
+
+@overflow(wrap)
+priv fn table_find_entry(store: Store, key: [u8], h32: u64) -> Option<u64> {
+    let cap = store.ctrl.len()
+    if cap == 0 { return .None }
+    let mask = cap - 1
+    let tag = ctrl_tag(h32)
+    let s = h32 & mask
+    while true {
+        let c = store.ctrl[s]
+        if c == CTRL_EMPTY { return .None }
+        if c == tag {
+            let idx = store.slots[s].to_u64()
+            let e = store.entries[idx]
+            if meta_h32(e.meta) == h32 && std.bytes.eq(pool_slice(store.pool, e.key_ref), key) {
+                return .Some(idx)
+            }
+        }
+        s = (s + 1) & mask
+    }
+    .None
+}
+
+@overflow(wrap)
+priv fn table_find_slot_by_idx(store: Store, entry_idx: u64, h32: u64) -> u64 {
+    let mask = store.ctrl.len() - 1
+    let tag = ctrl_tag(h32)
+    let target = entry_idx.to_u32()
+    let s = h32 & mask
+    while true {
+        if store.ctrl[s] == tag && store.slots[s] == target {
+            return s
+        }
+        s = (s + 1) & mask
+    }
+    s
+}
+
+@overflow(wrap)
+priv fn table_insert_slot(mut store: Store, entry_idx: u64, h32: u64) {
+    let mask = store.ctrl.len() - 1
+    let tag = ctrl_tag(h32)
+    let s = h32 & mask
+    while store.ctrl[s] != CTRL_EMPTY {
+        s = (s + 1) & mask
+    }
+    store.ctrl[s] = tag
+    store.slots[s] = entry_idx.to_u32()
+}
+
+@overflow(wrap)
+priv fn table_delete_slot(mut store: Store, slot: u64) {
+    let mask = store.ctrl.len() - 1
+    let hole = slot
+    let scan = (hole + 1) & mask
+    while store.ctrl[scan] != CTRL_EMPTY {
+        let eidx = store.slots[scan].to_u64()
+        let home = meta_h32(store.entries[eidx].meta) & mask
+        let dist_scan = (scan - home) & mask
+        let dist_hole = (scan - hole) & mask
+        if dist_scan >= dist_hole {
+            store.ctrl[hole] = store.ctrl[scan]
+            store.slots[hole] = store.slots[scan]
+            hole = scan
+        }
+        scan = (scan + 1) & mask
+    }
+    store.ctrl[hole] = CTRL_EMPTY
+}
+
+priv fn remove_at(mut store: Store, idx: u64) {
+    let entry = store.entries[idx]
+    let h32 = meta_h32(entry.meta)
+    let slot = table_find_slot_by_idx(store, idx, h32)
+    table_delete_slot(mut store, slot)
+    store.used_bytes -= entry_bytes(entry)
+    pool_free(mut store.pool, entry.key_ref)
+    if !meta_is_int(entry.meta) {
+        pool_free(mut store.pool, entry.val_word)
+    }
+    let last = store.entries.len() - 1
+    if idx != last {
+        let moved = store.entries[last]
+        store.entries[idx] = moved
+        let moved_slot = table_find_slot_by_idx(store, last, meta_h32(moved.meta))
+        store.slots[moved_slot] = idx.to_u32()
+    }
+    store.entries.truncate(last)
+}
+
 @cold
 priv fn maybe_shrink(mut store: Store) {
     let count = store.entries.len()
     if count == 0 && store.peak_len >= 64 {
-        store.entries = std.SecureMap.with_key(store.sip_key)
+        store.entries = []
+        store.slots = []
+        store.ctrl = []
+        store.pool = BytePool {}
+        store.scratch = []
         store.peak_len = 0
         store.cursor = 0
+        store.compact_cursor = 0
+        store.used_bytes = 0
     } else if store.peak_len >= 4096 && count * 4 < store.peak_len {
-        let fresh: std.SecureMap<Vec<u8>, Entry> = std.SecureMap.with_key_and_capacity(store.sip_key, count * 2)
-        let old = std.mem.replace(mut store.entries, move fresh)
-        while !old.is_empty() {
-            let last = old.len() - 1
-            let key = old.keys_view()[last].clone()
-            if old.remove(key.clone()) is .Some(entry) {
-                store.entries.insert(move key, move entry)
-            }
+        let fresh: Vec<Entry> = Vec.with_capacity(count * 2)
+        for e in store.entries {
+            fresh.push(e)
         }
+        store.entries = move fresh
+        let new_cap: u64 = 16
+        while count * 4 >= new_cap * 3 {
+            new_cap *= 2
+        }
+        table_rehash(mut store, new_cap)
         store.peak_len = store.entries.len()
         store.cursor = 0
+        store.compact_cursor = 0
     }
 }
 
+fn remove_at_and_shrink(mut store: Store, idx: u64) {
+    remove_at(mut store, idx)
+    maybe_shrink(mut store)
+}
+
 fn remove_key(mut store: Store, key: [u8]) -> bool {
-    let removed = store.entries.remove(key.to_vec()) is .Some(_)
-    if removed { maybe_shrink(mut store) }
-    removed
+    let h32 = hash_key(store.sip_key, key)
+    let .Some(idx) = table_find_entry(store, key, h32) else { return false }
+    remove_at(mut store, idx)
+    maybe_shrink(mut store)
+    true
 }
 
 fn clear(mut store: Store) {
-    store.entries = std.SecureMap.with_key(store.sip_key)
+    store.entries = []
+    store.slots = []
+    store.ctrl = []
+    store.pool = BytePool {}
+    store.scratch = []
     store.cursor = 0
+    store.compact_cursor = 0
     store.peak_len = 0
+    store.used_bytes = 0
 }
 
 fn lookup(mut store: Store, key: [u8], now_ms: i64) -> Option<u64> {
-    let .Some(i) = store.entries.index_of_slice_opt(key) else { return .None }
-    if !expired(store.entries.values_view()[i], now_ms) { return .Some(i) }
-    let _ = remove_key(mut store, key)
+    let h32 = hash_key(store.sip_key, key)
+    let .Some(i) = table_find_entry(store, key, h32) else { return .None }
+    if !expired(store.entries[i], now_ms) {
+        store.entries[i].meta = meta_touch(store.entries[i].meta, now_ms)
+        return .Some(i)
+    }
+    remove_at(mut store, i)
+    maybe_shrink(mut store)
     .None
 }
 
 fn reclaim(mut store: Store, now_ms: i64) {
     // Scan backwards so new inserts cannot extend the current sweep.
-    if store.cursor == 0 || store.cursor > store.entries.len() {
-        store.cursor = store.entries.len()
-    }
     let removed = false
-    for _ in 0..64 {
-        if store.cursor == 0 { break }
-        store.cursor -= 1
-        if expired(store.entries.values_view()[store.cursor], now_ms) {
-            let key = store.entries.keys_view()[store.cursor].clone()
-            let _ = store.entries.remove(key)
-            removed = true
+    for _ in 0..4 {
+        if store.cursor == 0 || store.cursor > store.entries.len() {
+            store.cursor = store.entries.len()
         }
+        let checked: u64 = 0
+        let removed_batch: u64 = 0
+        for _ in 0..64 {
+            if store.cursor == 0 { break }
+            store.cursor -= 1
+            checked += 1
+            let i = store.cursor
+            if expired(store.entries[i], now_ms) {
+                remove_at(mut store, i)
+                removed = true
+                removed_batch += 1
+            }
+        }
+        if store.cursor == 0 || removed_batch * 4 < checked { break }
     }
     if removed { maybe_shrink(mut store) }
+    compact_step(mut store)
 }
 
 fn purge_expired(mut store: Store, now_ms: i64) {
@@ -87,9 +612,8 @@ fn purge_expired(mut store: Store, now_ms: i64) {
     let i = store.entries.len()
     while i > 0 {
         i -= 1
-        if expired(store.entries.values_view()[i], now_ms) {
-            let key = store.entries.keys_view()[i].clone()
-            let _ = store.entries.remove(key)
+        if expired(store.entries[i], now_ms) {
+            remove_at(mut store, i)
             removed = true
         }
     }
@@ -97,23 +621,95 @@ fn purge_expired(mut store: Store, now_ms: i64) {
 }
 
 @inline
-fn update_entry(mut store: Store, i: u64, value: [u8], expires_at_ms: i64) {
-    let entries = store.entries.values_view_mut()
-    let cap = entries[i].value.cap()
-    if value.len() <= cap && cap <= value.len() * 2 + 256 {
-        entries[i].value.clear()
-        entries[i].value.push_bytes(value)
+fn update_entry(mut store: Store, i: u64, value: [u8], expires_at_ms: i64, now_ms: i64) {
+    let e = store.entries[i]
+    let old_vlen: u64 = if meta_is_int(e.meta) { 0 } else { ref_len(e.val_word) }
+    let new_vref = if meta_is_int(e.meta) {
+        pool_alloc(mut store.pool, value)
     } else {
-        entries[i].value = value.to_vec()
+        pool_overwrite(mut store.pool, e.val_word, value)
     }
-    entries[i].expires_at_ms = expires_at_ms
+    store.used_bytes = store.used_bytes - old_vlen + value.len()
+    store.entries[i].val_word = new_vref
+    store.entries[i].expires_at_ms = expires_at_ms
+    store.entries[i].meta = pack_meta(meta_h32(e.meta), false, now_ms)
 }
 
-fn set(mut store: Store, key: [u8], value: [u8], expires_at_ms: i64) {
-    if store.entries.index_of_slice_opt(key) is .Some(i) {
-        update_entry(mut store, i, value, expires_at_ms)
+fn set_int(mut store: Store, key: [u8], value: i64, expires_at_ms: i64, now_ms: i64) {
+    let h32 = hash_key(store.sip_key, key)
+    if table_find_entry(store, key, h32) is .Some(i) {
+        let e = store.entries[i]
+        if !meta_is_int(e.meta) {
+            let old_vlen = ref_len(e.val_word)
+            pool_free(mut store.pool, e.val_word)
+            store.used_bytes -= old_vlen
+        }
+        store.entries[i].val_word = value.to_u64()
+        store.entries[i].expires_at_ms = expires_at_ms
+        store.entries[i].meta = pack_meta(meta_h32(e.meta), true, now_ms)
     } else {
-        store.entries.insert(key.to_vec(), Entry { value: value.to_vec(), expires_at_ms })
+        table_ensure_cap(mut store)
+        let kref = pool_alloc(mut store.pool, key)
+        let idx = store.entries.len()
+        store.entries.push(Entry {
+            key_ref: kref,
+            val_word: value.to_u64(),
+            expires_at_ms,
+            meta: pack_meta(h32, true, now_ms),
+        })
+        table_insert_slot(mut store, idx, h32)
+        store.used_bytes += ENTRY_OVERHEAD + key.len()
+        if store.entries.len() > store.peak_len {
+            store.peak_len = store.entries.len()
+        }
+    }
+}
+
+fn entry_growth_bytes(store: Store, existing: Option<u64>, key: [u8], value_len: u64) -> u64 {
+    if existing is .Some(idx) {
+        let old_vlen: u64 = if entry_is_int(store, idx) { 0 } else { entry_bytes_val(store, idx).len() }
+        if value_len > old_vlen { value_len - old_vlen } else { 0 }
+    } else {
+        ENTRY_OVERHEAD + key.len() + value_len
+    }
+}
+
+@inline
+@overflow(wrap)
+priv fn reverse_bits(n: u64) -> u64 {
+    let x = n
+    x = ((x & 0x5555555555555555u64) << 1) | ((x >> 1) & 0x5555555555555555u64)
+    x = ((x & 0x3333333333333333u64) << 2) | ((x >> 2) & 0x3333333333333333u64)
+    x = ((x & 0x0f0f0f0f0f0f0f0fu64) << 4) | ((x >> 4) & 0x0f0f0f0f0f0f0f0fu64)
+    x = ((x & 0x00ff00ff00ff00ffu64) << 8) | ((x >> 8) & 0x00ff00ff00ff00ffu64)
+    x = ((x & 0x0000ffff0000ffffu64) << 16) | ((x >> 16) & 0x0000ffff0000ffffu64)
+    (x << 32) | (x >> 32)
+}
+
+@inline
+@overflow(wrap)
+fn scan_advance(cursor: u64, mask: u64) -> u64 {
+    let v = cursor | (0xffffffffffffffffu64 ^ mask)
+    reverse_bits(reverse_bits(v) + 1u64)
+}
+
+fn set(mut store: Store, key: [u8], value: [u8], expires_at_ms: i64, now_ms: i64) {
+    let h32 = hash_key(store.sip_key, key)
+    if table_find_entry(store, key, h32) is .Some(i) {
+        update_entry(mut store, i, value, expires_at_ms, now_ms)
+    } else {
+        table_ensure_cap(mut store)
+        let kref = pool_alloc(mut store.pool, key)
+        let vref = pool_alloc(mut store.pool, value)
+        let idx = store.entries.len()
+        store.entries.push(Entry {
+            key_ref: kref,
+            val_word: vref,
+            expires_at_ms,
+            meta: pack_meta(h32, false, now_ms),
+        })
+        table_insert_slot(mut store, idx, h32)
+        store.used_bytes += ENTRY_OVERHEAD + key.len() + value.len()
         if store.entries.len() > store.peak_len {
             store.peak_len = store.entries.len()
         }
@@ -135,7 +731,6 @@ fn integer(bytes: [u8]) -> i64 fails { InvalidInteger } {
 struct CounterResult {
     value: i64,
     expires_at_ms: i64,
-    index: u64,
 }
 
 @derive(Copy)
@@ -146,56 +741,75 @@ enum ExpireOutcome {
 }
 
 fn add(mut store: Store, key: [u8], delta: i64, subtract: bool, now_ms: i64) -> CounterResult fails { InvalidInteger, std.Overflow } {
+    let h32 = hash_key(store.sip_key, key)
     let index = lookup(mut store, key, now_ms)
-    let current = if index is .Some(i) { integer(store.entries.values_view()[i].value)? } else { 0 }
-    let next = if subtract { current.checked_sub(delta)? } else { current.checked_add(delta)? }
     if index is .Some(i) {
-        let entries = store.entries.values_view_mut()
-        entries[i].value.clear()
-        entries[i].value.push_i64(next)
-        CounterResult { value: next, expires_at_ms: entries[i].expires_at_ms, index: i }
+        let e = store.entries[i]
+        let is_int = meta_is_int(e.meta)
+        let current = if is_int {
+            e.val_word.to_i64()
+        } else {
+            integer(pool_slice(store.pool, e.val_word))?
+        }
+        let next = if subtract { current.checked_sub(delta)? } else { current.checked_add(delta)? }
+        if !is_int {
+            let old_vlen = ref_len(e.val_word)
+            pool_free(mut store.pool, e.val_word)
+            store.used_bytes -= old_vlen
+        }
+        store.entries[i].val_word = next.to_u64()
+        store.entries[i].meta = pack_meta(meta_h32(e.meta), true, now_ms)
+        CounterResult { value: next, expires_at_ms: e.expires_at_ms }
     } else {
-        let value: Vec<u8> = Vec.with_capacity_u8(20)
-        value.push_i64(next)
-        let idx = store.entries.put(key.to_vec(), Entry { value, expires_at_ms: NO_EXPIRY })
+        let next = if subtract { 0i64.checked_sub(delta)? } else { 0i64.checked_add(delta)? }
+        table_ensure_cap(mut store)
+        let kref = pool_alloc(mut store.pool, key)
+        let idx = store.entries.len()
+        store.entries.push(Entry {
+            key_ref: kref,
+            val_word: next.to_u64(),
+            expires_at_ms: NO_EXPIRY,
+            meta: pack_meta(h32, true, now_ms),
+        })
+        table_insert_slot(mut store, idx, h32)
+        store.used_bytes += ENTRY_OVERHEAD + key.len()
         if store.entries.len() > store.peak_len {
             store.peak_len = store.entries.len()
         }
-        CounterResult { value: next, expires_at_ms: NO_EXPIRY, index: idx }
+        CounterResult { value: next, expires_at_ms: NO_EXPIRY }
     }
 }
 
 fn set_expiry_at(mut store: Store, key: [u8], expires_at_ms: i64) {
-    if store.entries.index_of_slice_opt(key) is .Some(i) {
-        store.entries.with_value_mut(i) { mut entry => entry.expires_at_ms = expires_at_ms }
+    let h32 = hash_key(store.sip_key, key)
+    if table_find_entry(store, key, h32) is .Some(i) {
+        store.entries[i].expires_at_ms = expires_at_ms
     }
 }
 
 @derive(Copy)
 struct InvalidExpiry {}
 
-fn deadline_checked(now_ms: i64, duration: i64, unit_ms: i64, wall_offset_ms: i64, check_wall: bool) -> i64 fails { InvalidExpiry } {
+fn deadline_checked(now_ms: i64, duration: i64, unit_ms: i64, wall_offset_ms: i64) -> i64 fails { InvalidExpiry } {
     try {
         let ttl_ms = duration.checked_mul(unit_ms)?
         let end = now_ms.checked_add(ttl_ms)?
         if end == NO_EXPIRY { fail InvalidExpiry {} }
-        if check_wall {
-            let _ = end.checked_add(wall_offset_ms)?
-        }
+        let _ = end.checked_add(wall_offset_ms)?
         end
     } catch { std.Overflow {} => fail InvalidExpiry {}, InvalidExpiry {} => fail InvalidExpiry {} }
 }
 
 fn pttl(mut store: Store, key: [u8], now_ms: i64) -> i64 {
     let .Some(i) = lookup(mut store, key, now_ms) else { return -2 }
-    let end = store.entries.values_view()[i].expires_at_ms
+    let end = store.entries[i].expires_at_ms
     if end == NO_EXPIRY { return -1 }
     end - now_ms
 }
 
 fn ttl(mut store: Store, key: [u8], now_ms: i64) -> i64 {
     let .Some(i) = lookup(mut store, key, now_ms) else { return -2 }
-    let end = store.entries.values_view()[i].expires_at_ms
+    let end = store.entries[i].expires_at_ms
     if end == NO_EXPIRY { return -1 }
     let remaining = end - now_ms
     remaining / 1000 + (remaining % 1000 + 500) / 1000
@@ -203,10 +817,81 @@ fn ttl(mut store: Store, key: [u8], now_ms: i64) -> i64 {
 
 fn persist(mut store: Store, key: [u8], now_ms: i64) -> bool {
     let .Some(i) = lookup(mut store, key, now_ms) else { return false }
-    let current = store.entries.values_view()[i].expires_at_ms
+    let current = store.entries[i].expires_at_ms
     if current == NO_EXPIRY { return false }
-    store.entries.with_value_mut(i) { mut entry => entry.expires_at_ms = NO_EXPIRY }
+    store.entries[i].expires_at_ms = NO_EXPIRY
     true
+}
+
+fn append_value(mut store: Store, idx: u64, suffix: [u8], now_ms: i64) -> u64 {
+    let e = store.entries[idx]
+    let is_int = meta_is_int(e.meta)
+    let old_vlen: u64 = if is_int { 0 } else { ref_len(e.val_word) }
+    store.scratch.clear()
+    if is_int {
+        let fmt = std.bytes.Bytes.with_capacity(20)
+        fmt.push_i64(e.val_word.to_i64())
+        store.scratch.push_bytes(fmt)
+    } else {
+        store.scratch.push_bytes(pool_slice(store.pool, e.val_word))
+    }
+    store.scratch.push_bytes(suffix)
+    let new_len = store.scratch.len()
+    let new_ref = pool_alloc(mut store.pool, store.scratch)
+    if !is_int {
+        pool_free(mut store.pool, e.val_word)
+    }
+    store.used_bytes = store.used_bytes - old_vlen + new_len
+    store.entries[idx].val_word = new_ref
+    store.entries[idx].meta = pack_meta(meta_h32(e.meta), false, now_ms)
+    new_len
+}
+
+fn abs_deadline_checked(now_ms: i64, ts: i64, unit_ms: i64, wall_offset_ms: i64) -> i64 fails { InvalidExpiry } {
+    try {
+        let abs_ms = ts.checked_mul(unit_ms)?
+        let wall_now_ms = now_ms.checked_add(wall_offset_ms)?
+        if abs_ms <= wall_now_ms { return now_ms }
+        let rem = abs_ms.checked_sub(wall_now_ms)?
+        let mono_end = now_ms.checked_add(rem)?
+        if mono_end == NO_EXPIRY { fail InvalidExpiry {} }
+        mono_end
+    } catch { std.Overflow {} => fail InvalidExpiry {}, InvalidExpiry {} => fail InvalidExpiry {} }
+}
+
+fn expire_at(
+    mut store: Store,
+    key: [u8],
+    ts: i64,
+    unit_ms: i64,
+    now_ms: i64,
+    wall_offset_ms: i64,
+) -> ExpireOutcome fails { InvalidExpiry } {
+    let end = abs_deadline_checked(now_ms, ts, unit_ms, wall_offset_ms)?
+    let .Some(i) = lookup(mut store, key, now_ms) else { return .Missing }
+    if end <= now_ms {
+        remove_at(mut store, i)
+        maybe_shrink(mut store)
+        .Deleted
+    } else {
+        store.entries[i].expires_at_ms = end
+        .Updated(end)
+    }
+}
+
+fn pexpiretime(mut store: Store, key: [u8], now_ms: i64, wall_offset_ms: i64) -> i64 {
+    let .Some(i) = lookup(mut store, key, now_ms) else { return -2 }
+    let end = store.entries[i].expires_at_ms
+    if end == NO_EXPIRY { return -1 }
+    wall_expiry(end, wall_offset_ms)
+}
+
+fn expiretime(mut store: Store, key: [u8], now_ms: i64, wall_offset_ms: i64) -> i64 {
+    let .Some(i) = lookup(mut store, key, now_ms) else { return -2 }
+    let end = store.entries[i].expires_at_ms
+    if end == NO_EXPIRY { return -1 }
+    let abs_ms = wall_expiry(end, wall_offset_ms)
+    abs_ms / 1000 + (abs_ms % 1000 + 500) / 1000
 }
 
 fn expire(
@@ -216,29 +901,262 @@ fn expire(
     unit_ms: i64,
     now_ms: i64,
     wall_offset_ms: i64,
-    check_wall: bool,
 ) -> ExpireOutcome fails { InvalidExpiry } {
-    let end = deadline_checked(now_ms, duration, unit_ms, wall_offset_ms, check_wall)?
+    let end = deadline_checked(now_ms, duration, unit_ms, wall_offset_ms)?
     let .Some(i) = lookup(mut store, key, now_ms) else { return .Missing }
     if end <= now_ms {
-        let _ = remove_key(mut store, key)
+        remove_at(mut store, i)
+        maybe_shrink(mut store)
         .Deleted
     } else {
-        store.entries.with_value_mut(i) { mut entry => entry.expires_at_ms = end }
+        store.entries[i].expires_at_ms = end
         .Updated(end)
     }
 }
 
-test "idle expiry reclaims a bounded batch without skipping moved entries" {
+fn parse_memory_bytes(raw: str) -> u64 fails { std.Malformed, std.Overflow } {
+    let b: [u8] = raw
+    if b.is_empty() { fail std.Malformed { at: 0 } }
+    let num_end = b.len()
+    while num_end > 0 {
+        let c = b[num_end - 1]
+        if c >= '0' && c <= '9' { break }
+        num_end -= 1
+    }
+    if num_end == 0 { fail std.Malformed { at: 0 } }
+    let base = std.num.parse_u64(raw[0..num_end])?
+    let suffix = b[num_end..b.len()]
+    let mult: u64 = if suffix.is_empty() {
+        1
+    } else if suffix.len() == 1 {
+        let c = suffix[0] | 32u8
+        if c == 'k' { 1024 }
+        else if c == 'm' { 1048576 }
+        else if c == 'g' { 1073741824 }
+        else { fail std.Malformed { at: num_end } }
+    } else if suffix.len() == 2 && (suffix[1] | 32u8) == 'b' {
+        let c = suffix[0] | 32u8
+        if c == 'k' { 1024 }
+        else if c == 'm' { 1048576 }
+        else if c == 'g' { 1073741824 }
+        else { fail std.Malformed { at: num_end } }
+    } else {
+        fail std.Malformed { at: num_end }
+    }
+    base.checked_mul(mult)?
+}
+
+priv fn fits_memory(store: Store, needed: u64) -> bool {
+    let target = try { store.used_bytes.checked_add(needed)? } catch {
+        std.Overflow {} => return false,
+    }
+    target <= store.max_memory
+}
+
+priv fn is_protected_key(
+    key: [u8],
+    has_protected: bool,
+    protected_key: [u8],
+    bytes: [u8],
+    protected_spans: [Span],
+) -> bool {
+    if has_protected && std.bytes.eq(key, protected_key) { return true }
+    let p: u64 = 1
+    while p < protected_spans.len() {
+        if std.bytes.eq(key, arg(bytes, protected_spans, p)) { return true }
+        p += 2
+    }
+    false
+}
+
+priv fn is_excluded(excluded: [u64], cand: u64) -> bool {
+    for item in excluded {
+        if item == cand { return true }
+    }
+    false
+}
+
+priv fn pick_victim(
+    mut store: Store,
+    now_ms: i64,
+    has_protected: bool,
+    protected_key: [u8],
+    bytes: [u8],
+    protected_spans: [Span],
+    excluded: [u64],
+) -> Option<u64> {
+    let len = store.entries.len()
+    if len == 0 { return .None }
+    let volatile_only = store.eviction is .VolatileLru || store.eviction is .VolatileTtl
+    let rounds: u64 = if volatile_only { 4 } else { 1 }
+    let best: Option<u64> = .None
+    let best_score: u64 = 0
+    let best_exp: i64 = std.i64.MAX
+    for _ in 0..rounds {
+        for _ in 0..EVICT_SAMPLES {
+            store.evict_rng = xorshift64(store.evict_rng)
+            let cand = store.evict_rng % len
+            if is_excluded(excluded, cand) {
+                continue
+            }
+            if is_protected_key(entry_key(store, cand), has_protected, protected_key, bytes, protected_spans) {
+                continue
+            }
+            let e = store.entries[cand]
+            if expired(e, now_ms) {
+                return .Some(cand)
+            }
+            if volatile_only && e.expires_at_ms == NO_EXPIRY {
+                continue
+            }
+            if store.eviction is .VolatileTtl {
+                if best is .None || e.expires_at_ms < best_exp {
+                    best = .Some(cand)
+                    best_exp = e.expires_at_ms
+                }
+            } else {
+                let age = lru_age(now_ms, meta_lru(e.meta))
+                if best is .None || age > best_score {
+                    best = .Some(cand)
+                    best_score = age
+                }
+            }
+        }
+        if best is .Some(_) { break }
+    }
+    if best is .None && excluded.len() < len {
+        let start = store.evict_rng % len
+        let limit: u64 = if len < 64 { len } else { 64 }
+        let eligible: u64 = 0
+        for step in 0..limit {
+            let cand = (start + step) % len
+            if is_excluded(excluded, cand) {
+                continue
+            }
+            if is_protected_key(entry_key(store, cand), has_protected, protected_key, bytes, protected_spans) {
+                continue
+            }
+            let e = store.entries[cand]
+            if expired(e, now_ms) {
+                return .Some(cand)
+            }
+            if volatile_only && e.expires_at_ms == NO_EXPIRY {
+                continue
+            }
+            if store.eviction is .VolatileTtl {
+                if best is .None || e.expires_at_ms < best_exp {
+                    best = .Some(cand)
+                    best_exp = e.expires_at_ms
+                }
+            } else {
+                let age = lru_age(now_ms, meta_lru(e.meta))
+                if best is .None || age > best_score {
+                    best = .Some(cand)
+                    best_score = age
+                }
+            }
+            eligible += 1
+            if eligible >= EVICT_SAMPLES { break }
+        }
+    }
+    best
+}
+
+priv fn ensure_memory_inner(
+    mut store: Store,
+    mut aof: Aof,
+    needed: u64,
+    now_ms: i64,
+    has_protected: bool,
+    protected_key: [u8],
+    bytes: [u8],
+    protected_spans: [Span],
+) fails { OutOfMemory } {
+    if store.max_memory == 0 || needed == 0 || fits_memory(store, needed) {
+        return
+    }
+    if needed > store.max_memory {
+        fail OutOfMemory {}
+    }
+    reclaim(mut store, now_ms)
+    if fits_memory(store, needed) {
+        return
+    }
+    if store.eviction is .NoEviction {
+        fail OutOfMemory {}
+    }
+    // Plan victims before mutating the store or AOF so OOM leaves existing keys untouched.
+    let victims: Vec<u64> = []
+    let projected_used = store.used_bytes
+    for _ in 0..EVICT_MAX_STEPS {
+        if projected_used <= store.max_memory && store.max_memory - projected_used >= needed {
+            break
+        }
+        let .Some(victim) = pick_victim(mut store, now_ms, has_protected, protected_key, bytes, protected_spans, victims) else {
+            break
+        }
+        victims.push(victim)
+        projected_used -= entry_bytes(store.entries[victim])
+    }
+    if projected_used > store.max_memory || store.max_memory - projected_used < needed {
+        fail OutOfMemory {}
+    }
+    // Sort descending so swap-remove never shifts a remaining victim index.
+    for i in 1..victims.len() {
+        let key = victims[i]
+        let j = i
+        while j > 0 && victims[j - 1] < key {
+            victims[j] = victims[j - 1]
+            j -= 1
+        }
+        victims[j] = key
+    }
+    for v in victims {
+        let was_expired = expired(store.entries[v], now_ms)
+        aof_del(mut aof, entry_key(store, v))
+        remove_at(mut store, v)
+        if !was_expired {
+            store.evicted_keys += 1
+        }
+    }
+    if !victims.is_empty() {
+        maybe_shrink(mut store)
+    }
+}
+
+fn ensure_memory(
+    mut store: Store,
+    mut aof: Aof,
+    needed: u64,
+    now_ms: i64,
+    has_protected: bool,
+    protected_key: [u8],
+) fails { OutOfMemory } {
+    ensure_memory_inner(mut store, mut aof, needed, now_ms, has_protected, protected_key, "", [])?
+}
+
+fn ensure_memory_except_spans(
+    mut store: Store,
+    mut aof: Aof,
+    needed: u64,
+    now_ms: i64,
+    bytes: [u8],
+    protected_spans: [Span],
+) fails { OutOfMemory } {
+    ensure_memory_inner(mut store, mut aof, needed, now_ms, false, "", bytes, protected_spans)?
+}
+
+test "idle expiry reclaims adaptive batches without skipping moved entries" {
     let store = Store {}
-    for i in 0..65 {
-        let key: Vec<u8> = [i.to_u8()]
-        store.entries.insert(move key, Entry { value: [], expires_at_ms: 10 })
+    for i in 0..300 {
+        let key = std.bytes.Bytes.new()
+        key.push_u64(i)
+        set(mut store, key, "", 10, 0)
     }
     reclaim(mut store, 10)
-    assert store.entries.len() == 1
+    assert store_len(store) == 44
     reclaim(mut store, 10)
-    assert store.entries.is_empty()
+    assert store_len(store) == 0
 }
 
 test "expiry revisits an old key while inserts outpace scanning" {
@@ -246,11 +1164,11 @@ test "expiry revisits an old key while inserts outpace scanning" {
     for batch in 0..7 {
         for i in 0..100 {
             let key: Vec<u8> = [batch.to_u8(), i.to_u8()]
-            store.entries.insert(move key, Entry { value: [], expires_at_ms: if batch == 0 { 1 } else { NO_EXPIRY } })
+            set(mut store, key, "", if batch == 0 { 1 } else { NO_EXPIRY }, batch.to_i64())
         }
         reclaim(mut store, batch.to_i64())
     }
-    assert store.entries.len() == 600
+    assert store_len(store) == 600
 }
 
 test "deleting all keys shrinks peak capacity cleanly" {
@@ -258,15 +1176,64 @@ test "deleting all keys shrinks peak capacity cleanly" {
     for i in 0..5000 {
         let key = std.bytes.Bytes.new()
         key.push_u64(i)
-        set(mut store, key, "v", NO_EXPIRY)
+        set(mut store, key, "v", NO_EXPIRY, 0)
     }
-    assert store.entries.len() == 5000
+    assert store_len(store) == 5000
     assert store.peak_len == 5000
     for i in 0..5000 {
         let key = std.bytes.Bytes.new()
         key.push_u64(i)
         assert remove_key(mut store, key)
     }
-    assert store.entries.is_empty()
+    assert store_len(store) == 0
     assert store.peak_len == 0
+    assert store.used_bytes == 0
+}
+
+test "BytePool reclaims empty chunks and compacts sparse chunks" {
+    let store = Store {}
+    let val: Vec<u8> = Vec.filled(4096, 'z')
+    for i in 0..200 {
+        let key = std.bytes.Bytes.new()
+        key.push_u64(i)
+        set(mut store, key, val, NO_EXPIRY, 0)
+    }
+    let initial_pool = store.pool.used_bytes
+    assert initial_pool > CHUNK_SIZE * 2
+    for i in 0..180 {
+        let key = std.bytes.Bytes.new()
+        key.push_u64(i)
+        assert remove_key(mut store, key)
+    }
+    for _ in 0..10 {
+        reclaim(mut store, 0)
+    }
+    assert store.pool.used_bytes < initial_pool
+    let sum: u64 = 0
+    for i in 0..store_len(store) {
+        sum += entry_bytes(store.entries[i])
+        assert std.bytes.eq(entry_bytes_val(store, i), val)
+    }
+    assert store.used_bytes == sum
+}
+
+test "memory parsing accepts byte counts and binary suffixes" {
+    assert (parse_memory_bytes("0")?) == 0
+    assert (parse_memory_bytes("512")?) == 512
+    assert (parse_memory_bytes("4k")?) == 4096
+    assert (parse_memory_bytes("4KB")?) == 4096
+    assert (parse_memory_bytes("2m")?) == 2097152
+    assert (parse_memory_bytes("2MB")?) == 2097152
+    assert (parse_memory_bytes("1g")?) == 1073741824
+    let bad: Vec<str> = ["abc", "-1", "1x"]
+    for raw in bad {
+        let rejected = try {
+            let _ = parse_memory_bytes(raw)?
+            false
+        } catch {
+            std.Malformed { .. } => true,
+            std.Overflow {} => true,
+        }
+        assert rejected
+    }
 }

@@ -138,7 +138,7 @@ def check_marrow(sock, reader):
     items = [read_item() for _ in range(14)]
     info = dict(zip(items[::2], items[1::2], strict=True))
     assert info[b"server"] == b"marrow", info
-    assert info[b"version"] == b"0.4.0", info
+    assert info[b"version"] == b"0.5.0", info
     assert info[b"proto"] == 2, info
     assert info[b"mode"] == b"standalone", info
     assert info[b"role"] == b"master", info
@@ -219,6 +219,38 @@ def check_marrow(sock, reader):
     sock.sendall(frame(b"DEL", b"halfclose"))
     assert reply(reader) == b":1\r\n"
 
+    scan_keys = [b"scan:a", b"scan:b", b"scan:c", b"other:1"]
+    for k in scan_keys:
+        sock.sendall(frame(b"SET", k, b"1"))
+        assert reply(reader) == b"+OK\r\n"
+    cursor = b"0"
+    found = set()
+    for _ in range(100):
+        sock.sendall(frame(b"SCAN", cursor, b"MATCH", b"scan:*", b"COUNT", b"2"))
+        assert reader.readline() == b"*2\r\n"
+        cursor = read_item()
+        arr_header = reader.readline()
+        assert arr_header.startswith(b"*") and arr_header.endswith(b"\r\n")
+        count = int(arr_header[1:])
+        for _ in range(count):
+            found.add(read_item())
+        if cursor == b"0":
+            break
+    assert cursor == b"0"
+    assert found == {b"scan:a", b"scan:b", b"scan:c"}, found
+    sock.sendall(frame(b"DEL", *scan_keys))
+    assert reply(reader) == b":4\r\n"
+
+    sock.sendall(frame(b"INFO", b"server"))
+    info_server = reply(reader)
+    assert b"# Server" in info_server and b"# Memory" not in info_server
+    sock.sendall(frame(b"INFO", b"memory"))
+    info_memory = reply(reader)
+    assert b"# Memory" in info_memory and b"# Server" not in info_memory
+    sock.sendall(frame(b"INFO", b"persistence"))
+    info_persistence = reply(reader)
+    assert b"# Persistence" in info_persistence and b"# Clients" not in info_persistence
+
 
 def trace(redis, key):
     with server(redis) as (sock, reader, pid):
@@ -255,6 +287,14 @@ def trace(redis, key):
             (b"MGET", key, b"m2", b"missing"),
             (b"UNLINK", key, b"m2"),
             (b"DBSIZE",),
+            (b"SET", b"ext", b"hello"), (b"STRLEN", b"ext"), (b"APPEND", b"ext", b"!"), (b"GET", b"ext"),
+            (b"SETNX", b"ext", b"no"), (b"SETNX", b"nx1", b"yes"), (b"GET", b"nx1"),
+            (b"MSETNX", b"nx1", b"no", b"nx2", b"no"), (b"MSETNX", b"nx2", b"ok", b"nx3", b"ok"), (b"MGET", b"nx2", b"nx3"),
+            (b"GETEX", b"ext", b"EX", b"300"), (b"EXPIREAT", b"ext", b"2000000000"), (b"EXPIRETIME", b"ext"),
+            (b"PEXPIREAT", b"ext", b"2000000000500"), (b"PEXPIRETIME", b"ext"), (b"EXPIRETIME", b"ext"),
+            (b"GETEX", b"ext", b"PERSIST"), (b"EXPIRETIME", b"ext"),
+            (b"GETDEL", b"ext"), (b"GETDEL", b"ext"), (b"STRLEN", b"ext"),
+            (b"INFO", b"nosuchsection"),
             (b"FLUSHDB",),
             (b"DBSIZE",),
         ]
@@ -440,6 +480,66 @@ def check_aof():
             stop(process, signal.SIGTERM, srv_pid)
 
 
+def check_memory():
+    val = b"m" * 200
+    with server(False, env={"MARROW_MAX_MEMORY": "2048", "MARROW_EVICTION": "noeviction"}) as (sock, reader, _):
+        stored = 0
+        hit_oom = False
+        for i in range(30):
+            sock.sendall(frame(b"SET", b"mem:%d" % i, val))
+            res = reply(reader)
+            if res == b"-OOM command not allowed when used memory > 'maxmemory'\r\n":
+                hit_oom = True
+                break
+            assert res == b"+OK\r\n", res
+            stored += 1
+        assert hit_oom and stored >= 1, (hit_oom, stored)
+
+        sock.sendall(frame(b"INFO"))
+        info_reply = reply(reader)
+        assert b"maxmemory:2048\r\n" in info_reply
+        assert b"maxmemory_policy:noeviction\r\n" in info_reply
+        assert b"used_memory:" in info_reply
+
+        sock.sendall(frame(b"DEL", b"mem:0"))
+        assert reply(reader) == b":1\r\n"
+        sock.sendall(frame(b"SET", b"mem:after", val))
+        assert reply(reader) == b"+OK\r\n"
+
+    with tempfile.TemporaryDirectory() as directory:
+        mem_aof = os.path.join(directory, "mem.aof")
+        env = {"MARROW_MAX_MEMORY": "2048", "MARROW_EVICTION": "allkeys-lru",
+               "MARROW_AOF": mem_aof, "MARROW_AOF_SYNC": "always"}
+        with server(False, env=env) as (sock, reader, _):
+            for i in range(30):
+                sock.sendall(frame(b"SET", b"lru:%d" % i, val))
+                assert reply(reader) == b"+OK\r\n"
+
+            sock.sendall(frame(b"INFO"))
+            info_reply = reply(reader)
+            evicted = None
+            for line in info_reply.splitlines():
+                if line.startswith(b"evicted_keys:"):
+                    evicted = int(line.split(b":", 1)[1])
+                    break
+            assert evicted is not None and evicted > 0, evicted
+
+            missing = []
+            for i in range(30):
+                sock.sendall(frame(b"GET", b"lru:%d" % i))
+                if reply(reader) == b"$-1\r\n":
+                    missing.append(i)
+            assert len(missing) >= 1
+            assert 29 not in missing
+
+        with server(False, env={"MARROW_AOF": mem_aof, "MARROW_AOF_SYNC": "always"}) as (sock, reader, _):
+            for i in missing:
+                sock.sendall(frame(b"GET", b"lru:%d" % i))
+                assert reply(reader) == b"$-1\r\n", i
+            sock.sendall(frame(b"GET", b"lru:29"))
+            assert reply(reader) == b"$200\r\n" + val + b"\r\n"
+
+
 if __name__ == "__main__":
     key = os.urandom(8) + b"\x00\xff"
     reference = trace(True, key)
@@ -447,4 +547,5 @@ if __name__ == "__main__":
     for i, (expected, observed) in enumerate(zip(reference, actual, strict=True)):
         assert expected == observed, (i, expected, observed)
     check_aof()
-    print(f"{len(actual)} replies matched Redis, 64 KiB binary, slow consumer, FD recovery, AOF crash/compaction, SIGTERM flush, and MARROW_ADDR passed")
+    check_memory()
+    print(f"{len(actual)} replies matched Redis, 64 KiB binary, slow consumer, FD recovery, AOF crash/compaction, SIGTERM flush, MARROW_ADDR, and maxmemory/eviction passed")

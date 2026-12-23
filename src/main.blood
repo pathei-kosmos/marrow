@@ -22,6 +22,20 @@ pub fn main() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net,
             .Some(raw) => std.num.parse_u64(raw)?,
             .None => DEFAULT_AUTO_COMPACT_BYTES,
         }
+        let max_memory = match std.sys.Env.var_non_empty("MARROW_MAX_MEMORY") {
+            .Some(raw) => parse_memory_bytes(raw)?,
+            .None => 0,
+        }
+        let eviction = match std.sys.Env.var_non_empty("MARROW_EVICTION") {
+            .Some(raw) => match parse_eviction_policy(raw) {
+                .Some(p) => p,
+                .None => {
+                    std.sys.Stdio.eprintln("Invalid MARROW_EVICTION '$raw'. Use noeviction, allkeys-lru, volatile-lru, or volatile-ttl.")
+                    return 1
+                },
+            },
+            .None => EvictionPolicy.NoEviction,
+        }
         let sync = match std.sys.Env.var_non_empty("MARROW_AOF_SYNC") {
             .Some(raw) => match parse_sync_policy(raw) {
                 .Some(p) => p,
@@ -32,7 +46,7 @@ pub fn main() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net,
             },
             .None => SyncPolicy.EverySec,
         }
-        let store = store_new()?
+        let store = store_new(0, eviction)?
         let signals = std.sys.Signals.open([.Int, .Term])?
         defer std.sys.Signals.close(move signals) ?? ()
         let aof = match std.sys.Env.var_non_empty("MARROW_AOF") {
@@ -40,6 +54,7 @@ pub fn main() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net,
             .None => aof_disabled(),
         }
         defer aof_close(move aof)
+        store.max_memory = max_memory
         let listener = std.sys.Net.listen(addr, std.sys.ListenOptions {})?
         defer std.sys.Net.close_quiet(move listener)
         serve(listener, move store, mut aof, max_clients, signals)?

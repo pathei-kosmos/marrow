@@ -186,6 +186,9 @@ def insert(redis, binary=None):
             for base in range(0, 1000000, 100):
                 sock.sendall(b"".join(frame(cmd, b"k%012d" % i) for i in range(base, base + 100)))
                 assert reader.read(len(expected) * 100) == expected * 100
+        if redis:
+            sock.sendall(frame(b"MEMORY", b"PURGE"))
+            assert reader.readline() == b"+OK\r\n"
         time.sleep(1)
         rss.append(rss_kib(pid))
 
